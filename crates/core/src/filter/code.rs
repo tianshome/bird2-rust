@@ -548,6 +548,25 @@ impl Line {
         self.0.changes_route
     }
 
+    /// May the code reference the dynamic attribute `code` (including in called functions)?
+    pub fn uses_ea(&self, code: crate::attrs::EaCode) -> bool {
+        let mut seen = HashSet::new();
+        let mut todo = vec![self.clone()];
+        while let Some(l) = todo.pop() {
+            if l.0.attrs.iter().any(|a| a.code == code) {
+                return true;
+            }
+            for i in l.0.ops.iter() {
+                if let Op::Call(f) = &i.op {
+                    if seen.insert(Rc::as_ptr(f)) {
+                        todo.extend(f.body.get().cloned());
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Tables used by `roa_check` and `aspa_check`, also in called functions.
     /// Routes have to be evaluated again after a change of these tables.
     pub fn roa_tables(&self) -> Vec<Rc<TableConfig>> {

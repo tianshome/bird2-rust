@@ -620,6 +620,9 @@ pub struct BgpChannelConfig {
     pub adv_interval: Btime,
     pub import_table: bool,
     pub export_table: bool,
+    pub export_suppress_igp_metric: bool,
+    pub(crate) export_suppress_ready: bool,
+    pub(crate) export_filter_reads_metric: bool,
     pub igp_table_ip4: Option<Rc<TableConfig>>,
     pub igp_table_ip6: Option<Rc<TableConfig>>,
     pub base_table: Option<Rc<TableConfig>>,
@@ -671,6 +674,9 @@ impl BgpChannelConfig {
             cost: 0,
             import_table: false,
             export_table: false,
+            export_suppress_igp_metric: false,
+            export_suppress_ready: false,
+            export_filter_reads_metric: false,
             adv_interval: Btime::ZERO,
             igp_table_ip4: None,
             igp_table_ip6: None,
@@ -933,7 +939,7 @@ fn finish_channel(p: &Parser<'_>, c: &BgpConfig, cf: &mut ProtoConfig, index: us
 
     cc.set_defaults(c);
     cc.set_tables(p, cf, &ch)?;
-    cc.check(p, c, &ch)?;
+    cc.check(p, &cf.name, c, &ch)?;
     *ch.spec_mut::<Rc<BgpChannelConfig>>() = Rc::new(cc);
     cf.channels[index] = Rc::new(ch);
     Ok(())
@@ -1017,8 +1023,23 @@ impl BgpChannelConfig {
         }
     }
 
-    fn check(&self, p: &Parser<'_>, c: &BgpConfig, ch: &ChannelConfig) -> CfResult {
+    fn check(&mut self, p: &Parser<'_>, proto_name: &str, c: &BgpConfig, ch: &ChannelConfig) -> CfResult {
         let is_sorted = ch.table.as_ref().is_some_and(|t| t.opts.borrow().sorted);
+        self.export_suppress_ready = false;
+        self.export_filter_reads_metric = false;
+        if self.export_suppress_igp_metric {
+            if self.secondary {
+                return p.err("Export update suppression is incompatible with the secondary option");
+            }
+            self.export_suppress_ready = true;
+            if ch.out_filter.uses_ea(bird_core::attrs::EA_GEN_IGP_METRIC) {
+                self.export_filter_reads_metric = true;
+                p.warn(format!(
+                    "{proto_name}.{}: export filter reads the IGP metric, update suppression compares filtered routes",
+                    ch.name
+                ));
+            }
+        }
         if let Some(t) = self.base_table.as_ref().filter(|t| !t.opts.borrow().trie_used) {
             return p.err(format!("Flowspec validation requires base table ({}) with trie", t.name));
         }

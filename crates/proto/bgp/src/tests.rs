@@ -76,6 +76,26 @@ impl Proto for Offline {
     fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         self.0.preexport(core, ch, n, r)
     }
+    fn export_same(
+        &mut self,
+        core: &mut Core,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: &Rte,
+        old: &Rte,
+    ) -> ExportSame {
+        Proto::export_same(&mut self.0, core, ch, n, new, old)
+    }
+    fn export_same_filtered(
+        &mut self,
+        core: &mut Core,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: &Rte,
+        old: &Rte,
+    ) -> bool {
+        Proto::export_same_filtered(&mut self.0, core, ch, n, new, old)
+    }
     fn reconfigure(&mut self, core: &mut Core, new: &Rc<ProtoConfig>) -> bool {
         self.0.reconfigure(core, new)
     }

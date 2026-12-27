@@ -85,6 +85,8 @@ struct KernelConfig {
     /// Kernel metric of all routes, zero to use attribute `krt_metric`.
     metric: u32,
     rx_buffer: u32,
+    /// Export filter references `igp_metric`, so metric-only updates compare encoded routes.
+    export_filter_reads_metric: bool,
 }
 impl Default for KernelConfig {
     fn default() -> Self {
@@ -97,6 +99,7 @@ impl Default for KernelConfig {
             table: libc::RT_TABLE_MAIN.into(),
             metric: 32,
             rx_buffer: 0,
+            export_filter_reads_metric: false,
         }
     }
 }
@@ -184,7 +187,10 @@ fn postconfig(p: &mut Parser<'_>, cf: &mut ProtoConfig) -> CfResult {
         c.ra_mode = RaMode::Merged;
         c.merge_limit = limit;
     }
-    let Some(table) = &ch.table else { return Ok(()) };
+    let reads_metric = ch.out_filter.uses_ea(EA_GEN_IGP_METRIC);
+    let table = ch.table.clone();
+    cf.spec_mut::<KernelConfig>().export_filter_reads_metric = reads_metric;
+    let Some(table) = table else { return Ok(()) };
     let mut attached = table.krt_attached.borrow_mut();
     // Several kernel tables may have copies of one table.
     let number_of = |name: &str| {
@@ -604,13 +610,13 @@ impl Kernel {
         }
         let (is_accepted, same_dest) = (self.sync.borrow().test(new.id), r.same_dest(expected));
         let same = is_accepted && same_dest;
-        // The previous daemon has left the same route. A new installation would interrupt traffic,
-        // as IPv6 routes are not replaced at once.
-        let is_inherited = same_dest && !self.tried.test(new.id) && r.same_attrs(expected);
-        if is_inherited {
+        // Treat an exact match already present in the kernel as synced so concurrent
+        // ID recycling does not trigger redundant Netlink rewrites during scans.
+        let is_matching = same_dest && r.same_attrs(expected);
+        if is_matching && !is_accepted {
             self.sync.borrow_mut().set(new.id);
         }
-        if is_inherited || same && (r.same_attrs(expected) || self.rewritten.test(new.id)) {
+        if is_matching || same && self.rewritten.test(new.id) {
             return self.trace(core, &r.net, "seen");
         }
         if same {
@@ -907,6 +913,24 @@ impl Kernel {
 
     /// Take over the kernel table and begin work, unless another instance has
     /// it (`krt_sys_start`).
+    /// Add `migrate_id` on `Kernel`
+    fn migrate_id(&mut self, old_id: u32, new_id: u32) {
+        if old_id == new_id {
+            return;
+        }
+        {
+            let mut sync = self.sync.borrow_mut();
+            sync.clear(old_id);
+            sync.set(new_id);
+        }
+        for map in [&mut self.tried, &mut self.seen, &mut self.rewritten] {
+            if map.test(old_id) {
+                map.clear(old_id);
+                map.set(new_id);
+            }
+        }
+    }
+
     fn attach(&mut self, core: &mut Core) -> bool {
         let family = match core.protos[self.id].net_type {
             Some(NetType::Ip4) => Family::Ip4,
@@ -1073,6 +1097,58 @@ impl Proto for Kernel {
             PreExport::Reject
         } else {
             PreExport::Process
+        }
+    }
+    fn export_same(
+        &mut self,
+        _core: &mut Core,
+        _ch: ChannelId,
+        _n: &NetAddr,
+        new: &Rte,
+        old: &Rte,
+    ) -> ExportSame {
+        if !self.initialized || !self.sync.borrow().test(old.id) {
+            return ExportSame::Differs;
+        }
+        if new.is_filtered() != old.is_filtered()
+            || new.src.proto == self.id
+            || old.src.proto == self.id
+        {
+            return ExportSame::Differs;
+        }
+        let same_nh =
+            new.attrs.dest == old.attrs.dest && nexthops_equal(&new.attrs.nh, &old.attrs.nh);
+        if Rc::ptr_eq(&new.src, &old.src)
+            && new.sender == old.sender
+            && same_nh
+            && new.attrs.same_except_hostentry_and_metric(&old.attrs)
+        {
+            if self.config().export_filter_reads_metric {
+                return ExportSame::SameIfFiltered;
+            }
+            self.migrate_id(old.id, new.id);
+            return ExportSame::Same;
+        }
+        if same_nh {
+            return ExportSame::SameIfFiltered;
+        }
+        ExportSame::Differs
+    }
+    fn export_same_filtered(
+        &mut self,
+        _core: &mut Core,
+        _ch: ChannelId,
+        n: &NetAddr,
+        new: &Rte,
+        old: &Rte,
+    ) -> bool {
+        let rn = self.encode(n, new);
+        let ro = self.encode(n, old);
+        if rn.is_some() && rn == ro {
+            self.migrate_id(old.id, new.id);
+            true
+        } else {
+            false
         }
     }
     /// `krt_rt_notify`

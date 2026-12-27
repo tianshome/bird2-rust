@@ -156,6 +156,64 @@ impl BgpProto {
         })
     }
 
+    /// Decide whether a change from `old` to `new` can be suppressed on wire export.
+    pub(crate) fn export_same(&self, channel: usize, new: &Rte, old: &Rte) -> ExportSame {
+        let c = &self.channels[channel];
+        if !c.conf.export_suppress_ready {
+            return ExportSame::Differs;
+        }
+        let mask = RteFlags::FILTERED | RteFlags::DAMPED;
+        if !Rc::ptr_eq(&new.src, &old.src)
+            || new.sender != old.sender
+            || new.flags & mask != old.flags & mask
+            || new.pflags != old.pflags
+        {
+            return ExportSame::Differs;
+        }
+        if c.conf.aigp
+            && (new.attrs.eattrs.find(EA_AIGP).is_some()
+                || old.attrs.eattrs.find(EA_AIGP).is_some())
+        {
+            return ExportSame::Differs;
+        }
+        if c.conf.aigp && c.conf.aigp_originate && new.attrs.source != Rts::Bgp {
+            return ExportSame::Differs;
+        }
+        if !new.attrs.same_except_hostentry_and_metric(&old.attrs) {
+            return ExportSame::Differs;
+        }
+        if new.attrs.dest == old.attrs.dest && nexthops_equal(&new.attrs.nh, &old.attrs.nh) {
+            if c.conf.export_filter_reads_metric {
+                ExportSame::SameIfFiltered
+            } else {
+                ExportSame::Same
+            }
+        } else {
+            ExportSame::SameIfFiltered
+        }
+    }
+
+    /// Compare wire-exported attributes of export-filtered routes.
+    pub(crate) fn export_same_filtered(
+        &self,
+        core: &Core,
+        channel: usize,
+        n: &NetAddr,
+        new: &Rte,
+        old: &Rte,
+    ) -> bool {
+        let c = &self.channels[channel];
+        let nh_differs =
+            new.attrs.dest != old.attrs.dest || !nexthops_equal(&new.attrs.nh, &old.attrs.nh);
+        if nh_differs && c.desc.mpls {
+            return false;
+        }
+        matches!(
+            (self.export_attrs(core, channel, n, new), self.export_attrs(core, channel, n, old)),
+            (Ok(na), Ok(oa)) if na == oa
+        )
+    }
+
     /// Put a changed route to the queue (`bgp_rt_notify`).
     pub(crate) fn export_route(
         &mut self,

@@ -246,6 +246,14 @@ impl FilterRef {
     pub fn changes_routes(&self) -> bool {
         matches!(self, FilterRef::Filter(f) if f.root.changes_route())
     }
+    /// May the filter reference the dynamic attribute `code`?
+    pub fn uses_ea(&self, code: EaCode) -> bool {
+        match self {
+            FilterRef::Accept | FilterRef::Reject => false,
+            FilterRef::Undef => true,
+            FilterRef::Filter(f) => f.root.uses_ea(code),
+        }
+    }
     /// ROA and ASPA tables used by the filter.
     pub fn roa_tables(&self) -> Vec<Rc<crate::table::TableConfig>> {
         match self {

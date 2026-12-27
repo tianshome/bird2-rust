@@ -168,6 +168,14 @@ pub enum PreExport {
     Drop,
 }
 
+/// Result of [`Proto::export_same`] for suppressing unchanged export updates.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ExportSame {
+    Differs,
+    Same,
+    SameIfFiltered,
+}
+
 /// Text of an attribute (`GA_*`).
 pub enum AttrText {
     Unknown,
@@ -248,6 +256,14 @@ pub trait Proto: Any {
     /// First step of an export, which may modify the route.
     fn preexport(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, r: &Rte) -> PreExport {
         PreExport::Process
+    }
+    /// Decide whether an update from `old` to `new` can be suppressed without re-exporting.
+    fn export_same(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, new: &Rte, old: &Rte) -> ExportSame {
+        ExportSame::Differs
+    }
+    /// Confirm suppression after both `new` and `old` have passed the export filter silently.
+    fn export_same_filtered(&mut self, core: &mut Core, ch: ChannelId, n: &NetAddr, new: &Rte, old: &Rte) -> bool {
+        false
     }
     /// Announce all routes of a channel again. Called only when
     /// [`Channel::reloadable`] is set, which is up to the protocol.

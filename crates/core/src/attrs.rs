@@ -475,6 +475,30 @@ impl EaList {
     pub fn remove(&mut self, id: EaCode) -> Option<Eattr> {
         self.0.binary_search_by_key(&id, |a| a.id).ok().map(|i| self.0.remove(i))
     }
+    /// Compare two sorted attribute lists ignoring `skip` (which must be present in both
+    /// lists or absent from both).
+    pub fn same_except(&self, other: &EaList, skip: EaCode) -> bool {
+        let mut xi = self.0.iter();
+        let mut yi = other.0.iter();
+        let (mut sx, mut sy) = (false, false);
+        loop {
+            let mut a = xi.next();
+            while a.is_some_and(|e| e.id == skip) {
+                sx = true;
+                a = xi.next();
+            }
+            let mut b = yi.next();
+            while b.is_some_and(|e| e.id == skip) {
+                sy = true;
+                b = yi.next();
+            }
+            match (a, b) {
+                (None, None) => return sx == sy,
+                (Some(ea), Some(eb)) if ea == eb => {}
+                _ => return false,
+            }
+        }
+    }
     /// Mark as explicitly undefined (`ea_unset_attr`).
     pub fn unset(&mut self, id: EaCode, local: bool) {
         let mut a = Eattr::int(id, 0, EaType::Int, 0);
@@ -607,6 +631,18 @@ impl Clone for Rta {
         (self.source, self.scope, self.dest) = (from.source, from.scope, from.dest);
         (self.pref, self.igp_metric, self.from) = (from.pref, from.igp_metric, from.from);
         self.mark.set(0);
+    }
+}
+
+impl Rta {
+    /// True if all attributes except `igp_metric`, `hostentry`, `dest`, and `nh` match
+    /// (also ignoring `EA_GEN_IGP_METRIC` in `eattrs`, which must be present in both or neither).
+    pub fn same_except_hostentry_and_metric(&self, other: &Rta) -> bool {
+        self.source == other.source
+            && self.scope == other.scope
+            && self.pref == other.pref
+            && self.from == other.from
+            && self.eattrs.same_except(&other.eattrs, EA_GEN_IGP_METRIC)
     }
 }
 

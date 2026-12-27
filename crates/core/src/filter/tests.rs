@@ -50,3 +50,32 @@ fn parse(core: &mut Core, text: &str) -> Result<Config, String> {
 fn data_file(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/filter/testdata").join(name)
 }
+
+#[test]
+fn uses_ea_detects_direct_and_transitive_refs() {
+    use crate::attrs::EA_GEN_IGP_METRIC;
+    assert!(!FilterRef::Accept.uses_ea(EA_GEN_IGP_METRIC));
+    assert!(!FilterRef::Reject.uses_ea(EA_GEN_IGP_METRIC));
+    assert!(FilterRef::Undef.uses_ea(EA_GEN_IGP_METRIC));
+
+    let check = |src: &str, name: &str| {
+        let mut c = core();
+        let cf = parse(&mut c, src).unwrap();
+        let sym = cf.root_scope.find(name).unwrap();
+        let res = match &*sym.class.borrow() {
+            SymClass::Filter(Some(f)) => FilterRef::Filter(f.clone()).uses_ea(EA_GEN_IGP_METRIC),
+            _ => panic!("not a filter: {name}"),
+        };
+        res
+    };
+    assert!(!check("filter clean { if net = 10.0.0.0/8 then accept; accept; }", "clean"));
+    assert!(check("filter rd { if igp_metric > 10 then accept; reject; }", "rd"));
+    assert!(check("filter wr { igp_metric = 5; accept; }", "wr"));
+    assert!(check("filter un { unset(igp_metric); accept; }", "un"));
+    assert!(check("filter df { if defined(igp_metric) then accept; reject; }", "df"));
+    assert!(check(
+        "function helper() -> bool { return igp_metric < 50; }
+         filter tr { if helper() then accept; reject; }",
+        "tr"
+    ));
+}

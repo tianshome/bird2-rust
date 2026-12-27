@@ -12,7 +12,7 @@ use crate::attrs::{nexthop_cmp, nexthop_merge, Nexthop, Nexthops, Rtd};
 use crate::channel::{Channel, ChannelId, ExportState, LimitAction, LimitDir};
 use crate::fib::FibCursor;
 use crate::filter::{FilterRef, FilterResult};
-use crate::proto::{PreExport, Proto, ProtoClassId, ProtoId, D_FILTERS, D_ROUTES};
+use crate::proto::{ExportSame, PreExport, Proto, ProtoClassId, ProtoId, D_FILTERS, D_ROUTES};
 use crate::{Core, Deferred};
 use bird_lib::NetAddr;
 use smallvec::SmallVec;
@@ -625,9 +625,38 @@ impl Core {
         };
         c.stats.exp_updates_received += 1;
         let old = old.filter(|r| c.export_map.test(r.id));
+        if !to.refeed && c.out_table.is_none() {
+            if let Some(old_r) = old {
+                if self.channel_export_same(to, new, old_r) {
+                    let c = &mut self.channels[to.ch];
+                    if new.id != old_r.id {
+                        c.export_map.clear(old_r.id);
+                        c.export_map.set(new.id);
+                    }
+                    self.rte_trace_out(D_ROUTES, to.ch, to.net, new, "changed only internal attributes");
+                    return;
+                }
+            }
+        }
         let new = self.export_filter(to.inst, to.ch, to.net, new, false);
         if new.is_some() || old.is_some() {
             self.do_rt_notify(to, new, old);
+        }
+    }
+
+    fn channel_export_same(&mut self, to: &mut Notification<'_>, new: &Rte, old: &Rte) -> bool {
+        match to.inst.export_same(self, to.ch, to.net, new, old) {
+            ExportSame::Differs => false,
+            ExportSame::Same => true,
+            ExportSame::SameIfFiltered => {
+                let Some(nf) = self.export_filter(to.inst, to.ch, to.net, new, true) else {
+                    return false;
+                };
+                let Some(of) = self.export_filter(to.inst, to.ch, to.net, old, true) else {
+                    return false;
+                };
+                to.inst.export_same_filtered(self, to.ch, to.net, &nf, &of)
+            }
         }
     }
 

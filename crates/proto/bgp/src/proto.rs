@@ -629,6 +629,32 @@ impl Proto for BgpProto {
             None => PreExport::Reject,
         }
     }
+    fn export_same(
+        &mut self,
+        _core: &mut Core,
+        ch: ChannelId,
+        _n: &NetAddr,
+        new: &Rte,
+        old: &Rte,
+    ) -> ExportSame {
+        match self.channel_by_id(ch) {
+            Some(i) => BgpProto::export_same(self, i, new, old),
+            None => ExportSame::Differs,
+        }
+    }
+    fn export_same_filtered(
+        &mut self,
+        core: &mut Core,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: &Rte,
+        old: &Rte,
+    ) -> bool {
+        match self.channel_by_id(ch) {
+            Some(i) => BgpProto::export_same_filtered(self, core, i, n, new, old),
+            None => false,
+        }
+    }
 
     fn reload_routes(&mut self, core: &mut Core, ch: ChannelId) {
         match self.channel_by_id(ch) {

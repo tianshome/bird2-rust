@@ -503,6 +503,8 @@ fn channel_item(p: &mut Parser<'_>, (proto, name): (&str, &str), c: &mut BgpChan
         c.ignore_otc = p.bool()?;
     } else if p.eat_kws(&["import", "table"])? {
         c.import_table = p.bool()?;
+    } else if p.eat_kws(&["export", "suppress", "igp", "metric"])? {
+        c.export_suppress_igp_metric = p.bool()?;
     } else if p.eat_kws(&["export", "table"])? {
         c.export_table = p.bool()?;
     } else if p.eat_kws(&["aigp", "originate"])? {
