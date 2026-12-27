@@ -1,6 +1,9 @@
 name: Build deb packages
 
 on:
+  push:
+    tags:
+      - "owd-*"
   release:
     types: [published]
   workflow_dispatch:
@@ -21,7 +24,7 @@ jobs:
     permissions:
       contents: write
     env:
-      RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
+      RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || github.event_name == 'workflow_dispatch' && inputs.release_tag || '' }}
     strategy:
       fail-fast: false
       matrix:
