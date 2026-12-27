@@ -13,12 +13,12 @@
 use super::announce::{Aspects, MAX_DEPTH};
 use super::update::{route_counter, Reason, Selection, Unchanged};
 use super::{Change, Listener, Listeners, RaMode, Rte, TableId, QUEUE_KEPT};
-use crate::attrs::RteSrc;
+use crate::attrs::{RteSrc, Rts};
 use crate::fib::Vacancy;
 use crate::channel::{ChState, ChannelId, ExportState};
 use crate::proto::{Proto, ProtoClassId};
 use crate::Core;
-use bird_lib::NetAddr;
+use bird_lib::{IpAddr, NetAddr};
 use std::rc::Rc;
 
 /// More routes would not fit into the first cache with everything they need.
@@ -185,6 +185,13 @@ impl Core {
                 self.channels[ch].stats.imp_withdraws_received += 1;
             }
         }
+        if self.tables[t].strip_from || self.tables[t].merge_paths {
+            for r in routes[..part.len()].iter_mut().flatten() {
+                if r.attrs.source == Rts::Bgp && !r.attrs.from.is_zero() {
+                    r.attrs_mut().from = IpAddr::NONE;
+                }
+            }
+        }
         self.rta_lookup_all(&mut routes[..part.len()]);
         self.tables[t].fib.prefetch_nets(part.iter().map(|i| &i.net));
         // A cleanup of another table withdraws labels before it announces its changes.
@@ -200,11 +207,13 @@ impl Core {
             let slot = self.tables[t].fib.probe(&net);
             let Some(reason) = reason else { continue };
             match (slot, route.take()) {
-                (Err(place), Some(new)) if !is_limited && new.is_valid() => {
+                (Err(place), Some(new)) if !is_limited && new.is_valid() && !self.tables[t].has_aliases(&net) => {
                     self.record_addition(ch, t, net, place, new);
                 }
                 (slot, route) => {
-                    if let Some(change) = self.rte_store(ch, &net, slot, route, &i.src, reason) {
+                    if self.tables[t].merge_paths || !self.tables[t].aliases.is_empty() {
+                        self.rte_merge_import(ch, &net, route, &i.src, reason, false, true);
+                    } else if let Some(change) = self.rte_store(ch, &net, slot, route, &i.src, reason) {
                         self.record_change(ch, t, net, change, reason);
                     }
                 }

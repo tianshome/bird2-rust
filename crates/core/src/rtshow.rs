@@ -435,8 +435,8 @@ impl Show {
             core.tables[self.table().table].name,
             {
                 let t = &core.tables[self.table().table];
-                if t.merge_paths && t.alias_count > 0 {
-                    format!(" ({} merged paths)", t.alias_count)
+                if t.merge_paths && !t.aliases.is_empty() {
+                    format!(" ({} merged paths)", t.aliases.len())
                 } else {
                     String::new()
                 }

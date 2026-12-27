@@ -34,10 +34,8 @@ impl super::Table {
         let flags = RteFlags::DISCARD | RteFlags::MODIFY;
         let is_due = |r: &super::Rte| r.flags.intersects(flags) || self.flushing.iter().any(|ch| r.sender == *ch);
         let alias_due = |n: &super::Net| {
-            self.aliases.get(&n.addr).is_some_and(|v| {
-                v.iter().any(|a| {
-                    a.flags.contains(RteFlags::DISCARD) || self.flushing.iter().any(|ch| a.sender == *ch)
-                })
+            self.aliases.any_net(&n.addr, |a| {
+                a.flags.contains(RteFlags::DISCARD) || self.flushing.iter().any(|ch| a.sender == *ch)
             })
         };
         slots.iter().position(|s| self.fib.slot(*s).is_some_and(|n| n.routes.iter().any(is_due) || alias_due(n)))
@@ -59,7 +57,7 @@ impl Core {
                 found = true;
             }
         }
-        for a in self.tables[t].aliases.values_mut().flat_map(|v| v.iter_mut()) {
+        for a in self.tables[t].aliases.iter_mut() {
             if a.sender == ch && a.flags.contains(on) && !a.flags.intersects(off) {
                 a.flags |= set;
                 found = true;
@@ -249,21 +247,14 @@ impl Core {
         let mut count = 0;
         // Drop stale or flushing merged paths first so only live ones get promoted.
         if let Some(addr) = self.tables[t].fib.slot(slot).map(|n| n.addr.clone()) {
-            let tab = &mut self.tables[t];
-            if let Some(list) = tab.aliases.get_mut(&addr) {
-                let flushing = &tab.flushing;
-                let before = list.len();
-                list.retain(|a| {
-                    let ch = self.channels.id_of(a.sender);
-                    !((a.flags.contains(RteFlags::DISCARD) || flushing.contains(&ch))
-                        && self.channels.contains(ch))
-                });
-                let removed = before - list.len();
-                tab.alias_count = tab.alias_count.saturating_sub(removed as u32);
-                if list.is_empty() {
-                    tab.aliases.remove(&addr);
-                }
-            }
+            let (tables, channels) = (&mut self.tables, &self.channels);
+            let tab = &mut tables[t];
+            let flushing = &tab.flushing;
+            tab.aliases.retain_net(&addr, |a| {
+                let ch = channels.id_of(a.sender);
+                !((a.flags.contains(RteFlags::DISCARD) || flushing.contains(&ch))
+                    && channels.contains(ch))
+            });
         }
         // Others may react by changes of the same network, therefore it is examined
         // again after each step.
@@ -279,9 +270,9 @@ impl Core {
                 let r = &net.routes[i];
                 let addr = net.addr.clone();
                 if self.tables[t].has_aliases_for(&addr, &r.src) {
-                    let (src, attrs, ch) = (r.src.clone(), r.attrs.clone(), r.sender(self));
-                    let is_labelled = self.uses_mpls_map(ch);
-                    self.rte_alias_promote(t, &addr, &src, &attrs, is_labelled);
+                    let (src, attrs) = (r.src.clone(), r.attrs.clone());
+                    self.rte_alias_promote(t, &addr, &src, &attrs, is_recording);
+                    count += 1;
                     continue;
                 }
                 self.rte_discard_at(t, slot, i, is_recording);

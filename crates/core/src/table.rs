@@ -6,6 +6,7 @@
 //! [`Core::rte_update`] from any of its hooks. The visible order of changes is
 //! the same.
 
+mod aliases;
 mod announce;
 mod batch;
 mod flowspec;
@@ -17,6 +18,8 @@ mod targets;
 #[cfg(test)]
 mod tests;
 mod update;
+
+pub(crate) use aliases::{Aliases, RteAlias};
 
 pub use routes::Routes;
 pub use targets::WantedTargets;
@@ -370,16 +373,6 @@ pub(crate) struct Walk {
 /// Maximum merged aliases stored per primary route; past this limit, routes are stored normally.
 pub(crate) const RTE_ALIAS_LIMIT: usize = 64;
 
-/// A BGP path merged into another stored route that shares the same resolved hostentry.
-pub(crate) struct RteAlias {
-    pub(crate) src: Rc<RteSrc>,
-    pub(crate) primary: Rc<RteSrc>,
-    pub(crate) sender: ShortId<Channel>,
-    /// Own stored attributes when `merge_keep_attrs` is enabled, or `None` to reuse primary's.
-    pub(crate) attrs: Option<Rc<Rta>>,
-    pub(crate) flags: RteFlags,
-}
-
 pub struct Table {
     pub name: String,
     pub addr_type: NetType,
@@ -408,9 +401,8 @@ pub struct Table {
     pub strip_from: bool,
     pub merge_paths: bool,
     pub merge_keep_attrs: bool,
-    /// Merged path aliases keyed by network address (keeps `Net` at 64 bytes).
-    pub(crate) aliases: HashMap<NetAddr, Vec<RteAlias>>,
-    pub(crate) alias_count: u32,
+    /// Merged path aliases keyed by network address in a compact contiguous slab.
+    pub(crate) aliases: Aliases,
     pub use_count: u32,
     pub rt_count: u32,
     /// Private table of a protocol, such as an import table.
@@ -471,12 +463,10 @@ pub enum Aspa {
 
 impl Table {
     pub fn has_aliases(&self, n: &NetAddr) -> bool {
-        self.aliases.get(n).is_some_and(|v| !v.is_empty())
+        self.aliases.has_net(n)
     }
     pub(crate) fn has_aliases_for(&self, n: &NetAddr, primary: &Rc<RteSrc>) -> bool {
-        self.aliases
-            .get(n)
-            .is_some_and(|v| v.iter().any(|a| Rc::ptr_eq(&a.primary, primary)))
+        self.aliases.has_for(n, primary)
     }
     pub fn is_ip(&self) -> bool {
         self.addr_type.is_ip()
@@ -522,6 +512,7 @@ impl Table {
         if crate::is_sparse(self.trie_refs.len(), self.trie_refs.capacity()) {
             self.trie_refs.shrink_to_fit();
         }
+        self.aliases.compact();
         self.fib.compact()
     }
     /// Number for another change.
@@ -544,7 +535,6 @@ impl Table {
         }
         (self.fib, self.rt_count) = (Fib::default(), 0);
         self.aliases.clear();
-        self.alias_count = 0;
         (self.trie, self.lengths) = (self.trie.is_some().then(Trie::new), LengthIndex::default());
         self.trie_refs.clear();
         self.id_map = Hmap::new();
@@ -602,8 +592,7 @@ impl Core {
             strip_from: opts.strip_from,
             merge_paths: opts.merge_paths,
             merge_keep_attrs: opts.merge_keep_attrs,
-            aliases: HashMap::new(),
-            alias_count: 0,
+            aliases: Aliases::default(),
             use_count: 0,
             rt_count: 0,
             internal: opts.internal,

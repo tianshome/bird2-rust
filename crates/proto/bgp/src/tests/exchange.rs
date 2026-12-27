@@ -727,3 +727,84 @@ fn table_strip_from_and_merge_hostentry_paths() {
     let show_k = w.lab.cli("show route all table t_keep");
     assert!(show_k.contains("from 10.0.0.6") && show_k.contains("BGP.med: 42"), "{show_k}");
 }
+
+#[test]
+fn table_strip_from_and_merge_hostentry_paths_batched() {
+    let config = "
+        ipv4 table igp4;
+        ipv4 table t_strip { strip from on; };
+        ipv4 table t_merge { merge hostentry paths on; };
+        ipv4 table t_keep { merge hostentry paths on keep attributes; };
+        protocol static nh1 { ipv4 { table igp4; }; route 10.9.0.1/32 via 10.0.0.9 { igp_metric = 10; }; }
+        protocol bgp p1 {
+          local 10.0.0.1 as 65001; neighbor 10.0.0.2 as 65001; multihop;
+          ipv4 { table t_strip; import all; export none; gateway recursive; igp table igp4; };
+        }
+        protocol bgp p2 {
+          local 10.0.0.1 as 65001; neighbor 10.0.0.3 as 65001; multihop;
+          ipv4 { table t_strip; import all; export none; gateway recursive; igp table igp4; };
+        }
+        protocol bgp m1 {
+          local 10.0.0.1 as 65001; neighbor 10.0.0.4 as 65001; multihop;
+          ipv4 { table t_merge; import all; export none; gateway recursive; igp table igp4; };
+        }
+        protocol bgp m2 {
+          local 10.0.0.1 as 65001; neighbor 10.0.0.5 as 65001; multihop;
+          ipv4 { table t_merge; import all; export none; gateway recursive; igp table igp4; };
+        }
+        protocol bgp k1 {
+          local 10.0.0.1 as 65001; neighbor 10.0.0.6 as 65001; multihop;
+          ipv4 { table t_keep; import all; export none; gateway recursive; igp table igp4; };
+        }
+        protocol bgp k2 {
+          local 10.0.0.1 as 65001; neighbor 10.0.0.7 as 65001; multihop;
+          ipv4 { table t_keep; import all; export none; gateway recursive; igp table igp4; };
+        }";
+    let mut w = Wire::new(&[&STATIC], config);
+    let nlri = "180a0101 180a0102 180a0103 180a0104";
+    let attrs = "40010100 400200 4003040a090001 40050400000064";
+
+    // Four prefixes per UPDATE forces the batched `import_together -> import_to` path.
+    w.receive("p1", &update("", attrs, nlri)).unwrap();
+    w.receive("p2", &update("", attrs, nlri)).unwrap();
+    w.lab.settle();
+    let strip_id = w.lab.core.table_order.iter().copied().find(|t| w.lab.core.tables[*t].name == "t_strip").unwrap();
+    for oct in 1..=4u8 {
+        let net_s = w.lab.core.tables[strip_id].fib.find(&NetAddr::ip4(Ip4::new(10, 1, oct, 0), 24)).unwrap();
+        assert_eq!(net_s.routes.len(), 2, "prefix 10.1.{oct}.0/24");
+        assert!(Rc::ptr_eq(&net_s.routes[0].attrs, &net_s.routes[1].attrs), "prefix 10.1.{oct}.0/24 attrs must share Rc");
+        assert!(net_s.routes[0].attrs.from.is_zero(), "prefix 10.1.{oct}.0/24 from must be stripped");
+    }
+
+    w.receive("m1", &update("", attrs, nlri)).unwrap();
+    w.receive("m2", &update("", attrs, nlri)).unwrap();
+    w.lab.settle();
+    let count_m = w.lab.cli("show route count table t_merge");
+    assert!(count_m.contains("4 of 4 routes for 4 networks in table t_merge (4 merged paths)"), "{count_m}");
+
+    // Batched withdraw of primary m1 promotes all 4 m2 aliases.
+    w.receive("m1", &update(nlri, "", "")).unwrap();
+    w.lab.settle();
+    let count_m2 = w.lab.cli("show route count table t_merge");
+    assert!(count_m2.contains("4 of 4 routes for 4 networks in table t_merge") && !count_m2.contains("merged paths"), "{count_m2}");
+    let show_m = w.lab.cli("show route table t_merge");
+    assert_eq!(show_m.matches("from 10.0.0.5").count(), 4, "{show_m}");
+
+    // Batched keep-attributes demotion + protocol disable (exercises prune_together with is_recording=true).
+    let attrs_hi = "40010100 400200 4003040a090001 80040400000005 400504000000c8";
+    let attrs_lo = "40010100 400200 4003040a090001 8004040000002a 40050400000064";
+    w.receive("k1", &update("", attrs_lo, nlri)).unwrap();
+    w.receive("k2", &update("", attrs_hi, nlri)).unwrap();
+    w.lab.settle();
+    let count_k = w.lab.cli("show route count table t_keep");
+    assert!(count_k.contains("4 of 4 routes for 4 networks in table t_keep (4 merged paths)"), "{count_k}");
+    assert_eq!(w.lab.cli("show route table t_keep").matches("from 10.0.0.7").count(), 4);
+
+    w.lab.cli("disable k2");
+    w.lab.settle();
+    let count_k2 = w.lab.cli("show route count table t_keep");
+    assert!(count_k2.contains("4 of 4 routes for 4 networks in table t_keep") && !count_k2.contains("merged paths"), "{count_k2}");
+    let show_k = w.lab.cli("show route all table t_keep");
+    assert_eq!(show_k.matches("from 10.0.0.6").count(), 4, "{show_k}");
+    assert_eq!(show_k.matches("BGP.med: 42").count(), 4, "{show_k}");
+}

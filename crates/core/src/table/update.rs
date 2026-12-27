@@ -242,7 +242,7 @@ impl Core {
             new => new,
         };
         let new = new.map(|r| self.rte_intern_for_table(self.channels[ch].table, r));
-        self.rte_merge_import(ch, n, new, src, reason, is_labelled);
+        self.rte_merge_import(ch, n, new, src, reason, is_labelled, false);
         if let Some(l) = label {
             self.mpls_handle_rte_cleanup(pid, l);
         }
@@ -272,6 +272,29 @@ impl Core {
         Some(he)
     }
 
+    /// Apply a route change either immediately or into the active batch recording buffer.
+    #[allow(clippy::too_many_arguments)]
+    fn rte_apply(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: Option<Rte>,
+        src: &Rc<RteSrc>,
+        reason: Reason,
+        is_labelled: bool,
+        is_recording: bool,
+    ) {
+        if is_recording && !is_labelled {
+            let t = self.channels[ch].table;
+            let slot = self.tables[t].fib.probe(n);
+            if let Some(change) = self.rte_store(ch, n, slot, new, src, reason) {
+                self.record_change(ch, t, n.clone(), change, reason);
+            }
+        } else {
+            self.rte_replace(ch, n, new, src, reason, is_labelled);
+        }
+    }
+
     /// Promote the best live alias of `primary_src` to a stored route before `primary_src`
     /// is removed or changes hostentry.
     pub(super) fn rte_alias_promote(
@@ -280,23 +303,12 @@ impl Core {
         n: &NetAddr,
         primary_src: &Rc<RteSrc>,
         primary_attrs: &Rc<Rta>,
-        is_labelled: bool,
+        is_recording: bool,
     ) {
-        let (taken, remaining) = {
-            let tab = &mut self.tables[t];
-            let Some(list) = tab.aliases.remove(n) else { return };
-            let mut taken = Vec::new();
-            let mut remaining = Vec::new();
-            for a in list {
-                if Rc::ptr_eq(&a.primary, primary_src) {
-                    tab.alias_count = tab.alias_count.saturating_sub(1);
-                    taken.push(a);
-                } else {
-                    remaining.push(a);
-                }
-            }
-            (taken, remaining)
-        };
+        let taken = self.tables[t].aliases.take_primary(n, primary_src);
+        if taken.is_empty() {
+            return;
+        }
         let mut live: Vec<(RteAlias, Rte)> = Vec::new();
         for a in taken {
             let ch = self.channels.id_of(a.sender);
@@ -321,9 +333,6 @@ impl Core {
             live.push((a, cand));
         }
         if live.is_empty() {
-            if !remaining.is_empty() {
-                self.tables[t].aliases.insert(n.clone(), remaining);
-            }
             return;
         }
         let mut best_idx = 0;
@@ -335,20 +344,13 @@ impl Core {
         let (best_alias, best_rte) = live.swap_remove(best_idx);
         let best_src = best_alias.src.clone();
         let best_ch = self.channels.id_of(best_alias.sender);
-        let mut kept = remaining;
-        {
-            let tab = &mut self.tables[t];
-            for (mut a, _) in live {
-                a.primary = best_src.clone();
-                tab.alias_count = tab.alias_count.saturating_add(1);
-                kept.push(a);
-            }
-            if !kept.is_empty() {
-                tab.aliases.insert(n.clone(), kept);
-            }
+        for (mut a, _) in live {
+            a.primary = best_src.clone();
+            self.tables[t].aliases.push(n, a);
         }
+        let best_labelled = self.uses_mpls_map(best_ch);
         self.rte_trace_in(D_ROUTES, best_ch, n, &best_rte, "promoted merged path");
-        self.rte_replace(best_ch, n, Some(best_rte), &best_src, Reason::Update, is_labelled);
+        self.rte_apply(best_ch, n, Some(best_rte), &best_src, Reason::Update, best_labelled, is_recording);
     }
 
     /// Demote a stored route into an alias of `into`, then withdraw it from stored routes.
@@ -358,40 +360,32 @@ impl Core {
         n: &NetAddr,
         old_route: &Rte,
         into: &Rc<RteSrc>,
-        is_labelled: bool,
+        is_recording: bool,
     ) {
         let old_ch = self.channels.id_of(old_route.sender);
         let keep_attrs = self.tables[t].merge_keep_attrs;
         let can_keep = self.channels.get(old_ch).is_some_and(|c| c.state == ChState::Up);
-        {
-            let tab = &mut self.tables[t];
-            let list = tab.aliases.entry(n.clone()).or_default();
-            for a in list.iter_mut() {
-                if Rc::ptr_eq(&a.primary, &old_route.src) {
-                    a.primary = into.clone();
-                }
-            }
-            if can_keep {
-                list.push(RteAlias {
+        self.tables[t].aliases.reparent(n, &old_route.src, into);
+        if can_keep {
+            self.tables[t].aliases.push(
+                n,
+                RteAlias {
                     src: old_route.src.clone(),
                     primary: into.clone(),
-                    sender: old_route.sender,
                     attrs: keep_attrs.then(|| old_route.attrs.clone()),
+                    sender: old_route.sender,
                     flags: old_route.flags & RteFlags::STALE,
-                });
-                tab.alias_count = tab.alias_count.saturating_add(1);
-            } else if list.is_empty() {
-                tab.aliases.remove(n);
-            }
-        }
-        if can_keep {
+                },
+            );
             self.rte_trace_in(D_ROUTES, old_ch, n, old_route, "demoted to merged path");
         }
-        self.rte_replace(old_ch, n, None, &old_route.src, Reason::Withdraw, is_labelled);
+        let old_labelled = self.uses_mpls_map(old_ch);
+        self.rte_apply(old_ch, n, None, &old_route.src, Reason::Withdraw, old_labelled, is_recording);
     }
 
     /// Import wrapper implementing `merge hostentry paths [keep attributes]`.
-    fn rte_merge_import(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rte_merge_import(
         &mut self,
         ch: ChannelId,
         n: &NetAddr,
@@ -399,29 +393,16 @@ impl Core {
         src: &Rc<RteSrc>,
         reason: Reason,
         is_labelled: bool,
+        is_recording: bool,
     ) {
         let t = self.channels[ch].table;
         if !self.tables[t].merge_paths && !self.tables[t].has_aliases(n) {
-            return self.rte_replace(ch, n, new, src, reason, is_labelled);
+            return self.rte_apply(ch, n, new, src, reason, is_labelled, is_recording);
         }
         let nhe = new.as_ref().and_then(Self::merge_hostentry).cloned();
 
         // Check if `src` is currently stored as an alias of another route.
-        let existing_alias = {
-            let tab = &mut self.tables[t];
-            let mut empty = false;
-            let removed = tab.aliases.get_mut(n).and_then(|list| {
-                let pos = list.iter().position(|a| Rc::ptr_eq(&a.src, src))?;
-                let a = list.swap_remove(pos);
-                tab.alias_count = tab.alias_count.saturating_sub(1);
-                empty = list.is_empty();
-                Some(a)
-            });
-            if empty {
-                tab.aliases.remove(n);
-            }
-            removed
-        };
+        let existing_alias = self.tables[t].aliases.take_src(n, src);
         if let Some(mut alias) = existing_alias {
             let same_primary = new.as_ref().zip(nhe.as_ref()).is_some_and(|(nr, he)| {
                 let primary_he = self.tables[t]
@@ -439,9 +420,7 @@ impl Core {
             });
             if same_primary {
                 alias.flags -= Rte::REFRESH;
-                let tab = &mut self.tables[t];
-                tab.aliases.entry(n.clone()).or_default().push(alias);
-                tab.alias_count = tab.alias_count.saturating_add(1);
+                self.tables[t].aliases.push(n, alias);
                 self.channels[ch].stats.imp_updates_ignored += 1;
                 if let Some(nr) = &new {
                     self.rte_trace_in(D_ROUTES, ch, n, nr, "refreshed merged path");
@@ -466,7 +445,7 @@ impl Core {
                 _ => true,
             };
             if he_changed && self.tables[t].has_aliases_for(n, src) {
-                self.rte_alias_promote(t, n, src, old_attrs, is_labelled);
+                self.rte_alias_promote(t, n, src, old_attrs, is_recording);
             }
         }
 
@@ -484,15 +463,11 @@ impl Core {
                         .as_ref()
                         .and_then(|(_, ohe)| ohe.as_ref())
                         .is_some_and(|ohe| Rc::ptr_eq(ohe, he));
-                    let count_for = |target: &Rc<RteSrc>| {
-                        self.tables[t].aliases.get(n).map_or(0, |v| {
-                            v.iter().filter(|a| Rc::ptr_eq(&a.primary, target)).count()
-                        })
-                    };
-                    let total = count_for(&p.src) + if old_same { count_for(src) } else { 0 };
+                    let total = self.tables[t].aliases.count_for(n, &p.src)
+                        + if old_same { self.tables[t].aliases.count_for(n, src) } else { 0 };
                     if total < RTE_ALIAS_LIMIT {
                         if rte_better(self, n, nr, Some(&p)) {
-                            self.rte_replace(ch, n, new, src, reason, is_labelled);
+                            self.rte_apply(ch, n, new, src, reason, is_labelled, is_recording);
                             let both_present = self.tables[t].fib.find(n).is_some_and(|net| {
                                 net.find_src(&p.src).is_some() && net.find_src(src).is_some()
                             });
@@ -502,35 +477,29 @@ impl Core {
                                     .find(n)
                                     .and_then(|net| net.find_src(&p.src).cloned());
                                 if let Some(fp) = fresh_p {
-                                    self.rte_alias_demote(t, n, &fp, src, is_labelled);
+                                    self.rte_alias_demote(t, n, &fp, src, is_recording);
                                 }
                             }
                             return;
                         }
                         let keep_attrs = self.tables[t].merge_keep_attrs;
-                        {
-                            let tab = &mut self.tables[t];
-                            let list = tab.aliases.entry(n.clone()).or_default();
-                            if old_same {
-                                for a in list.iter_mut() {
-                                    if Rc::ptr_eq(&a.primary, src) {
-                                        a.primary = p.src.clone();
-                                    }
-                                }
-                            }
-                            list.push(RteAlias {
+                        if old_same {
+                            self.tables[t].aliases.reparent(n, src, &p.src);
+                        }
+                        self.tables[t].aliases.push(
+                            n,
+                            RteAlias {
                                 src: src.clone(),
                                 primary: p.src.clone(),
-                                sender: ch.into(),
                                 attrs: keep_attrs.then(|| nr.attrs.clone()),
+                                sender: ch.into(),
                                 flags: nr.flags & RteFlags::STALE,
-                            });
-                            tab.alias_count = tab.alias_count.saturating_add(1);
-                        }
+                            },
+                        );
                         self.channels[ch].stats.imp_updates_accepted += 1;
                         self.rte_trace_in(D_ROUTES, ch, n, nr, "merged path");
                         if old_info.is_some() {
-                            self.rte_replace(ch, n, None, src, reason, is_labelled);
+                            self.rte_apply(ch, n, None, src, reason, is_labelled, is_recording);
                         }
                         return;
                     }
@@ -538,7 +507,7 @@ impl Core {
             }
         }
 
-        self.rte_replace(ch, n, new, src, reason, is_labelled);
+        self.rte_apply(ch, n, new, src, reason, is_labelled, is_recording);
     }
 
     /// Whether routes of the channel are associated with MPLS labels. Routes of

@@ -46,7 +46,11 @@ impl Core {
         let table = |t: &crate::table::Table| {
             // The first route of each network is in the table itself.
             let routes = (t.rt_count as usize).saturating_sub(t.fib.len()) * Routes::SIZE_OF_OTHERS;
-            size_of_val(t) + t.fib.mem_size() + t.trie.as_ref().map_or(0, |t| t.mem_size()) + routes
+            size_of_val(t)
+                + t.fib.mem_size()
+                + t.trie.as_ref().map_or(0, |t| t.mem_size())
+                + t.aliases.mem_size()
+                + routes
         };
         self.tables.iter().map(|(_, t)| table(t)).sum()
     }
