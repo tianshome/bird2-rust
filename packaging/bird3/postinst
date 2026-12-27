@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "configure" ]; then
+    if ! getent passwd bird >/dev/null; then
+        adduser --quiet --system --group --no-create-home --home /run/bird bird
+    fi
+
+    dpkg-statoverride --list /etc/bird >/dev/null || dpkg-statoverride --update --add bird bird 0750 /etc/bird
+    dpkg-statoverride --list /etc/bird/bird.conf >/dev/null || dpkg-statoverride --update --add bird bird 0640 /etc/bird/bird.conf
+
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload || true
+        systemctl enable bird.service >/dev/null 2>&1 || true
+        if [ -n "$2" ]; then
+            systemctl try-restart bird.service || true
+        fi
+    fi
+fi
+
+exit 0

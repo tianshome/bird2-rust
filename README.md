@@ -41,6 +41,13 @@ back by itself when the new one does not work.
 
 This needs amd64 and Debian 12, Ubuntu 22.04 or newer. More is in [docs/INSTALL.md](docs/INSTALL.md).
 
+This fork also ships Babel one-way-delay (OWD) latency measurement (`latency mode owd|rtt`
+and the `OWD (ms)` column in `show babel neighbors`), BGP and kernel IGP-metric update
+suppression (`export suppress igp metric`), table options `strip from` and
+`merge hostentry paths [keep attributes]`, and a standalone `bird3` Debian package built by
+`tools/package-bird3.sh` (`.github/workflows/deb-packages.yml` targets Ubuntu 20.04/24.04/26.04
+and Debian 13). `tools/package.sh` accepts either `bird2` or `bird3`.
+
 ## Build and install
 
 Linux only. Needed are Rust (the version tested is in `.github/workflows/ci.yml`) and a

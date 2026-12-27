@@ -1,0 +1,93 @@
+name: Build deb packages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to upload assets to (optional for manual runs)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.100.1
+
+jobs:
+  build-deb:
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: ubuntu-20.04-amd64
+            runner: ubuntu-latest
+            image: ubuntu:20.04
+          - distro: ubuntu-20.04-arm64
+            runner: ubuntu-24.04-arm
+            image: ubuntu:20.04
+          - distro: ubuntu-24.04-amd64
+            runner: ubuntu-latest
+            image: ubuntu:24.04
+          - distro: ubuntu-24.04-arm64
+            runner: ubuntu-24.04-arm
+            image: ubuntu:24.04
+          - distro: debian-13-amd64
+            runner: ubuntu-latest
+            image: debian:trixie
+          - distro: ubuntu-26.04-amd64
+            runner: ubuntu-latest
+            image: ubuntu:26.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build bird2-rust and bird3 deb packages
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN" \
+            -e CARGO_INCREMENTAL=0 \
+            -v "$PWD":/src -w /src "${{ matrix.image }}" bash -lc '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential binutils ca-certificates curl dpkg-dev git
+              curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN"
+              export PATH="$HOME/.cargo/bin:$PATH"
+              git config --global --add safe.directory /src
+              tools/package.sh dist-raw
+              tools/package-bird3.sh dist-raw
+            '
+      - name: Collect deb artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist-debs
+          for f in dist-raw/*.deb; do
+            cp "$f" "dist-debs/${{ matrix.distro }}-$(basename "$f")"
+          done
+          (cd dist-debs && sha256sum *.deb > "SHA256SUMS-${{ matrix.distro }}")
+      - name: Upload deb artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.distro }}
+          path: dist-debs/*
+          if-no-files-found: error
+      - name: Upload debs to GitHub Release
+        if: ${{ env.RELEASE_TAG != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" dist-debs/*.deb "dist-debs/SHA256SUMS-${{ matrix.distro }}" --clobber

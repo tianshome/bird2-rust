@@ -195,6 +195,12 @@ Reconfiguration:
 - The option `debug` of a table does nothing in C. Here `states` reports creation
   and removal, `events` finished background work and `routes` changes of best
   routes.
+- New table options `strip from <bool>` and `merge hostentry paths <bool> [keep attributes]`:
+  `strip from` drops the sender address from stored BGP attributes (recovering `from` from the
+  route source for filters, `show route all` and flowspec checks), and `merge hostentry paths`
+  keeps secondary recursive BGP paths sharing the same resolved hostentry as per-table aliases
+  (promoted automatically on withdrawal or hostentry change). `show route count` appends
+  `(<n> merged paths)` when aliases are present.
 
 ## Route flap damping
 
@@ -533,6 +539,9 @@ Others:
   sent in rounds; after a round, the next one waits for 75 to 100 % of the time.
   Withdrawals, the initial transfer and repeated ones (route refresh, changes of the
   export filter) do not wait.
+- New BGP channel option `export suppress igp metric <bool>`, off by default: suppresses
+  re-export of updates that change only internal hostentry or IGP-metric attributes (incompatible
+  with `secondary`, and warns if the export filter references `igp_metric`).
 
 ## Protocol aggregator
 
@@ -687,6 +696,11 @@ Others:
 - When the kernel does not take packets for a long time, newer hellos, updates and requests
   replace those which wait. In C, the queue grows without a limit.
 - At most 4096 neighbors are remembered for one interface.
+- Babel sockets enable `SO_TIMESTAMPNS` (falling back to `SO_TIMESTAMP`) for kernel RX
+  timestamps, exchange one-way-delay sub-TLV 4 on IHU messages using NTP 4-timestamp clock skew
+  estimation, accept standalone timestamps on IHU messages without requiring a hello timestamp,
+  default to `latency mode owd` (configurable per interface to `owd` or `rtt`), and add an
+  `OWD (ms)` column to `show babel neighbors`.
 
 ## Protocol bridge
 
@@ -897,6 +911,11 @@ Configuration, interfaces and neighbors:
   routes follow it.
 - Netmasks with holes in Hello packets are refused (`prefix garbled`).
 - At most 4096 neighbors are remembered for one interface.
+- Babel sockets enable `SO_TIMESTAMPNS` (falling back to `SO_TIMESTAMP`) for kernel RX
+  timestamps, exchange one-way-delay sub-TLV 4 on IHU messages using NTP 4-timestamp clock skew
+  estimation, accept standalone timestamps on IHU messages without requiring a hello timestamp,
+  default to `latency mode owd` (configurable per interface to `owd` or `rtt`), and add an
+  `OWD (ms)` column to `show babel neighbors`.
 
 Authentication:
 
@@ -1440,6 +1459,9 @@ Graceful restart:
   sends them.
 - Notifications about MPLS routes are ignored by C and learned by the next scan;
   here they are learned at once.
+- Kernel channels suppress redundant Netlink updates when only internal hostentry or IGP-metric
+  attributes changed (unless the export filter references `igp_metric`), and `scan_own` keeps
+  routes marked synchronized when destination and attributes match.
 
 ## Clients
 

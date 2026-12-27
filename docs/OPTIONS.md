@@ -28,8 +28,18 @@ protocol bgp uplink {
                 export none;
                 rpki reload interval 60;        # at most one automatic reload in 60 s
                 advertisement interval 5;       # pause between rounds of announcements, in s
+                export suppress igp metric on;  # skip updates changing only IGP metric/hostentry
         };
 }
+```
+
+## Tables
+
+```bird
+ipv4 table bgp_merged {
+        strip from on;                          # drop sender `from` from stored BGP attributes
+        merge hostentry paths on keep attributes; # alias BGP paths sharing a hostentry
+};
 ```
 
 ## BGP
@@ -109,7 +119,7 @@ protocol ospf v2 {
 ```bird
 protocol babel {
         metric smoothing 4 s;                   # RFC 8966 A.3
-        interface "eth*" { type wired; hello interval 4; };     # a unit is not necessary
+        interface "eth*" { type wired; hello interval 4; latency mode owd; };   # or rtt
 }
 
 protocol rip {

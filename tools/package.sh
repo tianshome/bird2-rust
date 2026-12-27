@@ -64,10 +64,10 @@ Priority: optional
 EOF
 }
 {
-    control bird2-rust "bird2, libc6 (>= $libc)" net
+    control bird2-rust "bird2 | bird3, libc6 (>= $libc)" net
     cat <<EOF
 Description: Rust version of the BIRD Internet Routing Daemon
- It takes the place of the programs of the package bird2, whose service, user and
+ It takes the place of the programs of the package bird2 or bird3, whose service, user and
  configuration stay in use. The original is back when this package is removed, or after
  the command "bird2-rust off".
 EOF
