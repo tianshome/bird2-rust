@@ -67,14 +67,14 @@ jobs:
               curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$RUSTUP_TOOLCHAIN"
               export PATH="$HOME/.cargo/bin:$PATH"
               git config --global --add safe.directory /src
-              tools/package.sh dist-raw
-              tools/package-bird3.sh dist-raw
+              tools/package.sh target/dist
+              tools/package-bird3.sh target/dist
             '
       - name: Collect deb artifacts
         run: |
           set -euo pipefail
           mkdir -p dist-debs
-          for f in dist-raw/*.deb; do
+          for f in target/dist/*.deb; do
             cp "$f" "dist-debs/${{ matrix.distro }}-$(basename "$f")"
           done
           (cd dist-debs && sha256sum *.deb > "SHA256SUMS-${{ matrix.distro }}")
