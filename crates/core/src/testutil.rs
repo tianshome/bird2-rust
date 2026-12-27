@@ -35,6 +35,7 @@ pub(crate) const DUMMY_CLASS: ProtoClass = ProtoClass {
         igp_metric: None,
         route_info: None,
         attr_text: None,
+        get_from: None,
     },
     commands: &[],
     parse_global: None,
@@ -52,6 +53,9 @@ pub(crate) fn table_config(name: &str, addr_type: NetType, change: impl FnOnce(&
         trie_used: false,
         min_settle_time: Btime::secs(1),
         max_settle_time: Btime::secs(20),
+        strip_from: false,
+        merge_paths: false,
+        merge_keep_attrs: false,
     };
     change(&mut opts);
     Rc::new(TableConfig {

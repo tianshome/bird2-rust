@@ -63,6 +63,7 @@ pub static BFD: ProtoClass = ProtoClass {
         igp_metric: None,
         route_info: None,
         attr_text: None,
+        get_from: None,
     },
     commands: show::COMMANDS,
     parse_global: None,

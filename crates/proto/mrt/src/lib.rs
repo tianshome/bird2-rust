@@ -42,6 +42,7 @@ pub static MRT: ProtoClass = ProtoClass {
         igp_metric: None,
         route_info: None,
         attr_text: None,
+        get_from: None,
     },
     commands: &[CliCommand {
         path: "mrt dump",

@@ -29,6 +29,7 @@ pub const RTE_HOOKS: RteHooks = RteHooks {
     igp_metric: Some(rte_igp_metric),
     route_info: Some(route_info),
     attr_text: Some(attr_text),
+    get_from: None,
 };
 
 fn metric(r: &Rte, code: EaCode) -> u32 {

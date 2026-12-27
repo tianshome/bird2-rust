@@ -94,7 +94,7 @@ impl StaticAttr {
         let nh = a.nexthop();
         let iface = || nh.and_then(|n| n.iface.as_ref());
         match self {
-            StaticAttr::From => Val::Ip(a.from),
+            StaticAttr::From => Val::Ip(r.sender_from()),
             StaticAttr::Gw => Val::Ip(nh.map_or(IpAddr::NONE, |n| n.gw)),
             StaticAttr::Net => Val::Net(n.clone()),
             StaticAttr::Proto => Val::String(r.src.proto_name.borrow().clone()),

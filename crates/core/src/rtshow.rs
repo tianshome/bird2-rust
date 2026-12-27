@@ -428,11 +428,19 @@ impl Show {
         cli_msg!(
             cli,
             -1007,
-            "{} of {} routes for {} networks in table {}",
+            "{} of {} routes for {} networks in table {}{}",
             self.total.shown - self.before.shown,
             self.total.routes - self.before.routes,
             self.total.nets - self.before.nets,
-            core.tables[self.table().table].name
+            core.tables[self.table().table].name,
+            {
+                let t = &core.tables[self.table().table];
+                if t.merge_paths && t.alias_count > 0 {
+                    format!(" ({} merged paths)", t.alias_count)
+                } else {
+                    String::new()
+                }
+            }
         );
     }
 
@@ -590,8 +598,9 @@ impl Show {
             pad(out, start, 20);
             [" ", a.dest.name(), " [", &r.src.proto_name.borrow(), " "].iter().for_each(|s| out.push_str(s));
             times.borrow_mut().push(r.lastmod(), core.now(), core.now_real(), out);
-            if !a.from.is_zero() && a.nexthop().map(|n| n.gw) != Some(a.from) {
-                let _ = write!(out, " from {}", a.from);
+            let from = r.sender_from();
+            if !from.is_zero() && a.nexthop().map(|n| n.gw) != Some(from) {
+                let _ = write!(out, " from {}", from);
             }
             out.push(']');
             out.push_str(match (primary, sync_error) {

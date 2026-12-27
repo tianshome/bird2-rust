@@ -344,3 +344,8 @@ pub fn route_info(_: &Core, r: &Rte, out: &mut String) {
     }
     out.push(']');
 }
+
+/// Recover the peer IP when `from` was stripped from the stored BGP route attributes.
+pub fn get_from(src: &RteSrc) -> IpAddr {
+    src.info_ref::<SessionInfo>().map_or(IpAddr::NONE, |s| s.remote_ip)
+}

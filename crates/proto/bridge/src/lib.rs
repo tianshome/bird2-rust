@@ -61,6 +61,7 @@ pub static BRIDGE: ProtoClass = ProtoClass {
             }
             _ => AttrText::Unknown,
         }),
+        get_from: None,
     },
     commands: &[],
     parse_global: None,

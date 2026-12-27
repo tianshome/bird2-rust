@@ -63,6 +63,7 @@ pub static EVPN: ProtoClass = ProtoClass {
         igp_metric: None,
         route_info: Some(|_, r, out| out.push_str(&format_metric(r))),
         attr_text: None,
+        get_from: None,
     },
     commands: &[],
     parse_global: None,

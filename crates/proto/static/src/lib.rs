@@ -44,6 +44,7 @@ pub static STATIC: ProtoClass = ProtoClass {
         igp_metric: None,
         route_info: Some(route_info),
         attr_text: None,
+        get_from: None,
     },
     commands: &[CliCommand {
         path: "show static",

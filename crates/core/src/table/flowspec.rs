@@ -21,9 +21,9 @@ fn first_asn(a: &Rta) -> Option<u32> {
     aspath::first_regular(as_path(a)).filter(|asn| *asn != 0)
 }
 /// ORIGINATOR_ID if present, otherwise the address of the BGP neighbor.
-fn is_same_originator(a: &Rta, b: &Rta) -> bool {
-    match (a.eattrs.get_int(BGP_ORIGINATOR_ID, 0), b.eattrs.get_int(BGP_ORIGINATOR_ID, 0)) {
-        (0, 0) => a.from == b.from,
+fn is_same_originator(a: &Rta, b: &Rte) -> bool {
+    match (a.eattrs.get_int(BGP_ORIGINATOR_ID, 0), b.attrs.eattrs.get_int(BGP_ORIGINATOR_ID, 0)) {
+        (0, 0) => a.from == b.sender_from(),
         (x, y) => x == y,
     }
 }
@@ -91,7 +91,7 @@ impl Core {
 
         // RFC 8955 6. b) The best matching unicast route has the same originator.
         let Some((_, best)) = best.filter(|(_, r)| r.attrs.source == Rts::Bgp) else { return false };
-        if !is_same_originator(a, &best.attrs) {
+        if !is_same_originator(a, &best) {
             return false;
         }
         let Some(asn) = first_asn(&best.attrs) else { return false };

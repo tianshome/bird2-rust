@@ -1,16 +1,18 @@
 //! Changes of routes: import from protocols, selection of the best route, import
 //! and export tables.
 
-use super::{log_limited, Change, Routes, Rte, RteFlags, TableId};
+use super::{log_limited, Change, Routes, Rte, RteAlias, RteFlags, TableId, RTE_ALIAS_LIMIT};
+use crate::arena::ShortId;
 use crate::fib::Vacancy;
-use crate::attrs::{Rta, Rtd, RteSrc};
+use crate::attrs::{Rta, Rtd, RteSrc, Rts};
 use crate::channel::{ChState, Channel, ChannelId, ChannelStats, Limit, LimitAction, LimitDir, LimitState};
 use crate::filter::{FilterRef, FilterResult};
+use crate::hostcache::{own_labels, rta_apply_hostentry, HostEntry};
 use crate::proto::{rte_better, Proto, ProtoClassId, ProtoId, SelectInGroups, D_FILTERS, D_ROUTES};
 use crate::table::RaMode;
 use crate::{log_trace, Core};
 use bird_lib::ip::AddrClass;
-use bird_lib::{NetAddr, NetMask, NetType, Scope};
+use bird_lib::{IpAddr, NetAddr, NetMask, NetType, Scope};
 use smallvec::SmallVec;
 use std::ops::Range;
 use std::rc::Rc;
@@ -239,18 +241,304 @@ impl Core {
             }
             new => new,
         };
-        let new = new.map(|r| self.rte_intern(r));
-        self.rte_replace(ch, n, new, src, reason, is_labelled);
+        let new = new.map(|r| self.rte_intern_for_table(self.channels[ch].table, r));
+        self.rte_merge_import(ch, n, new, src, reason, is_labelled);
         if let Some(l) = label {
             self.mpls_handle_rte_cleanup(pid, l);
         }
     }
 
-    /// Replace attributes of a route by shared ones.
+    /// Replace attributes of a route by shared ones, dropping `from` on BGP routes when
+    /// the target table enables `strip from` or `merge hostentry paths`.
     #[inline]
-    pub(super) fn rte_intern(&mut self, mut r: Rte) -> Rte {
+    pub(super) fn rte_intern_for_table(&mut self, t: TableId, mut r: Rte) -> Rte {
+        let tab = &self.tables[t];
+        if (tab.strip_from || tab.merge_paths) && r.attrs.source == Rts::Bgp && !r.attrs.from.is_zero() {
+            r.attrs_mut().from = IpAddr::NONE;
+        }
         r.attrs = self.rta_lookup(r.attrs);
         r
+    }
+
+    /// Hostentry eligible for merging on `r`, or `None` when the route cannot be merged.
+    fn merge_hostentry(r: &Rte) -> Option<&Rc<HostEntry>> {
+        if !r.is_valid() || is_in_group(r) || r.attrs.source != Rts::Bgp {
+            return None;
+        }
+        let he = r.attrs.hostentry.as_ref()?;
+        if !own_labels(&r.attrs).is_empty() {
+            return None;
+        }
+        Some(he)
+    }
+
+    /// Promote the best live alias of `primary_src` to a stored route before `primary_src`
+    /// is removed or changes hostentry.
+    pub(super) fn rte_alias_promote(
+        &mut self,
+        t: TableId,
+        n: &NetAddr,
+        primary_src: &Rc<RteSrc>,
+        primary_attrs: &Rc<Rta>,
+        is_labelled: bool,
+    ) {
+        let (taken, remaining) = {
+            let tab = &mut self.tables[t];
+            let Some(list) = tab.aliases.remove(n) else { return };
+            let mut taken = Vec::new();
+            let mut remaining = Vec::new();
+            for a in list {
+                if Rc::ptr_eq(&a.primary, primary_src) {
+                    tab.alias_count = tab.alias_count.saturating_sub(1);
+                    taken.push(a);
+                } else {
+                    remaining.push(a);
+                }
+            }
+            (taken, remaining)
+        };
+        let mut live: Vec<(RteAlias, Rte)> = Vec::new();
+        for a in taken {
+            let ch = self.channels.id_of(a.sender);
+            if !self.channels.get(ch).is_some_and(|c| c.state == ChState::Up) {
+                continue;
+            }
+            let attrs = match &a.attrs {
+                Some(stored) => {
+                    if let Some(he) = stored.hostentry.clone() {
+                        let mut copy = (**stored).clone();
+                        rta_apply_hostentry(&mut copy, &he, &[]);
+                        self.rta_lookup(Rc::new(copy))
+                    } else {
+                        stored.clone()
+                    }
+                }
+                None => primary_attrs.clone(),
+            };
+            let mut cand = Rte::new(attrs, &a.src);
+            cand.sender = a.sender;
+            cand.flags = a.flags;
+            live.push((a, cand));
+        }
+        if live.is_empty() {
+            if !remaining.is_empty() {
+                self.tables[t].aliases.insert(n.clone(), remaining);
+            }
+            return;
+        }
+        let mut best_idx = 0;
+        for i in 1..live.len() {
+            if live[i].0.attrs.is_some() && rte_better(self, n, &live[i].1, Some(&live[best_idx].1)) {
+                best_idx = i;
+            }
+        }
+        let (best_alias, best_rte) = live.swap_remove(best_idx);
+        let best_src = best_alias.src.clone();
+        let best_ch = self.channels.id_of(best_alias.sender);
+        let mut kept = remaining;
+        {
+            let tab = &mut self.tables[t];
+            for (mut a, _) in live {
+                a.primary = best_src.clone();
+                tab.alias_count = tab.alias_count.saturating_add(1);
+                kept.push(a);
+            }
+            if !kept.is_empty() {
+                tab.aliases.insert(n.clone(), kept);
+            }
+        }
+        self.rte_trace_in(D_ROUTES, best_ch, n, &best_rte, "promoted merged path");
+        self.rte_replace(best_ch, n, Some(best_rte), &best_src, Reason::Update, is_labelled);
+    }
+
+    /// Demote a stored route into an alias of `into`, then withdraw it from stored routes.
+    fn rte_alias_demote(
+        &mut self,
+        t: TableId,
+        n: &NetAddr,
+        old_route: &Rte,
+        into: &Rc<RteSrc>,
+        is_labelled: bool,
+    ) {
+        let old_ch = self.channels.id_of(old_route.sender);
+        let keep_attrs = self.tables[t].merge_keep_attrs;
+        let can_keep = self.channels.get(old_ch).is_some_and(|c| c.state == ChState::Up);
+        {
+            let tab = &mut self.tables[t];
+            let list = tab.aliases.entry(n.clone()).or_default();
+            for a in list.iter_mut() {
+                if Rc::ptr_eq(&a.primary, &old_route.src) {
+                    a.primary = into.clone();
+                }
+            }
+            if can_keep {
+                list.push(RteAlias {
+                    src: old_route.src.clone(),
+                    primary: into.clone(),
+                    sender: old_route.sender,
+                    attrs: keep_attrs.then(|| old_route.attrs.clone()),
+                    flags: old_route.flags & RteFlags::STALE,
+                });
+                tab.alias_count = tab.alias_count.saturating_add(1);
+            } else if list.is_empty() {
+                tab.aliases.remove(n);
+            }
+        }
+        if can_keep {
+            self.rte_trace_in(D_ROUTES, old_ch, n, old_route, "demoted to merged path");
+        }
+        self.rte_replace(old_ch, n, None, &old_route.src, Reason::Withdraw, is_labelled);
+    }
+
+    /// Import wrapper implementing `merge hostentry paths [keep attributes]`.
+    fn rte_merge_import(
+        &mut self,
+        ch: ChannelId,
+        n: &NetAddr,
+        new: Option<Rte>,
+        src: &Rc<RteSrc>,
+        reason: Reason,
+        is_labelled: bool,
+    ) {
+        let t = self.channels[ch].table;
+        if !self.tables[t].merge_paths && !self.tables[t].has_aliases(n) {
+            return self.rte_replace(ch, n, new, src, reason, is_labelled);
+        }
+        let nhe = new.as_ref().and_then(Self::merge_hostentry).cloned();
+
+        // Check if `src` is currently stored as an alias of another route.
+        let existing_alias = {
+            let tab = &mut self.tables[t];
+            let mut empty = false;
+            let removed = tab.aliases.get_mut(n).and_then(|list| {
+                let pos = list.iter().position(|a| Rc::ptr_eq(&a.src, src))?;
+                let a = list.swap_remove(pos);
+                tab.alias_count = tab.alias_count.saturating_sub(1);
+                empty = list.is_empty();
+                Some(a)
+            });
+            if empty {
+                tab.aliases.remove(n);
+            }
+            removed
+        };
+        if let Some(mut alias) = existing_alias {
+            let same_primary = new.as_ref().zip(nhe.as_ref()).is_some_and(|(nr, he)| {
+                let primary_he = self.tables[t]
+                    .fib
+                    .find(n)
+                    .and_then(|net| net.find_src(&alias.primary))
+                    .and_then(Self::merge_hostentry);
+                let he_ok = primary_he.is_some_and(|phe| Rc::ptr_eq(phe, he));
+                let sender_ok = alias.sender == ShortId::from(ch);
+                let attrs_ok = match &alias.attrs {
+                    None => true,
+                    Some(stored) => Rc::ptr_eq(stored, &nr.attrs),
+                };
+                he_ok && sender_ok && attrs_ok
+            });
+            if same_primary {
+                alias.flags -= Rte::REFRESH;
+                let tab = &mut self.tables[t];
+                tab.aliases.entry(n.clone()).or_default().push(alias);
+                tab.alias_count = tab.alias_count.saturating_add(1);
+                self.channels[ch].stats.imp_updates_ignored += 1;
+                if let Some(nr) = &new {
+                    self.rte_trace_in(D_ROUTES, ch, n, nr, "refreshed merged path");
+                }
+                return;
+            }
+            if new.is_none() {
+                self.channels[ch].stats.imp_withdraws_accepted += 1;
+                return;
+            }
+        }
+
+        // If `src` owns a stored route with aliases and is withdrawn or switches hostentry,
+        // promote one alias first so the group remains advertised without a drop.
+        let old_info = self.tables[t].fib.find(n).and_then(|net| {
+            let r = net.find_src(src)?;
+            Some((r.attrs.clone(), Self::merge_hostentry(r).cloned()))
+        });
+        if let Some((old_attrs, old_he)) = &old_info {
+            let he_changed = match (old_he, &nhe) {
+                (Some(a), Some(b)) => !Rc::ptr_eq(a, b),
+                _ => true,
+            };
+            if he_changed && self.tables[t].has_aliases_for(n, src) {
+                self.rte_alias_promote(t, n, src, old_attrs, is_labelled);
+            }
+        }
+
+        // Try merging `new` into another stored route sharing the same hostentry.
+        if let (Some(nr), Some(he)) = (new.as_ref(), nhe.as_ref()) {
+            if self.tables[t].merge_paths {
+                let candidate = self.tables[t].fib.find(n).and_then(|net| {
+                    net.routes.iter().find(|r| {
+                        !Rc::ptr_eq(&r.src, src)
+                            && Self::merge_hostentry(r).is_some_and(|phe| Rc::ptr_eq(phe, he))
+                    }).cloned()
+                });
+                if let Some(p) = candidate {
+                    let old_same = old_info
+                        .as_ref()
+                        .and_then(|(_, ohe)| ohe.as_ref())
+                        .is_some_and(|ohe| Rc::ptr_eq(ohe, he));
+                    let count_for = |target: &Rc<RteSrc>| {
+                        self.tables[t].aliases.get(n).map_or(0, |v| {
+                            v.iter().filter(|a| Rc::ptr_eq(&a.primary, target)).count()
+                        })
+                    };
+                    let total = count_for(&p.src) + if old_same { count_for(src) } else { 0 };
+                    if total < RTE_ALIAS_LIMIT {
+                        if rte_better(self, n, nr, Some(&p)) {
+                            self.rte_replace(ch, n, new, src, reason, is_labelled);
+                            let both_present = self.tables[t].fib.find(n).is_some_and(|net| {
+                                net.find_src(&p.src).is_some() && net.find_src(src).is_some()
+                            });
+                            if both_present {
+                                let fresh_p = self.tables[t]
+                                    .fib
+                                    .find(n)
+                                    .and_then(|net| net.find_src(&p.src).cloned());
+                                if let Some(fp) = fresh_p {
+                                    self.rte_alias_demote(t, n, &fp, src, is_labelled);
+                                }
+                            }
+                            return;
+                        }
+                        let keep_attrs = self.tables[t].merge_keep_attrs;
+                        {
+                            let tab = &mut self.tables[t];
+                            let list = tab.aliases.entry(n.clone()).or_default();
+                            if old_same {
+                                for a in list.iter_mut() {
+                                    if Rc::ptr_eq(&a.primary, src) {
+                                        a.primary = p.src.clone();
+                                    }
+                                }
+                            }
+                            list.push(RteAlias {
+                                src: src.clone(),
+                                primary: p.src.clone(),
+                                sender: ch.into(),
+                                attrs: keep_attrs.then(|| nr.attrs.clone()),
+                                flags: nr.flags & RteFlags::STALE,
+                            });
+                            tab.alias_count = tab.alias_count.saturating_add(1);
+                        }
+                        self.channels[ch].stats.imp_updates_accepted += 1;
+                        self.rte_trace_in(D_ROUTES, ch, n, nr, "merged path");
+                        if old_info.is_some() {
+                            self.rte_replace(ch, n, None, src, reason, is_labelled);
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        self.rte_replace(ch, n, new, src, reason, is_labelled);
     }
 
     /// Whether routes of the channel are associated with MPLS labels. Routes of

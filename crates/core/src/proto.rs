@@ -21,7 +21,7 @@ use crate::neighbor::Neighbor;
 use crate::table::{Routes, Rte, TableId};
 use crate::Core;
 use bird_lib::ip::RouterId;
-use bird_lib::{Btime, NetAddr, NetType};
+use bird_lib::{Btime, IpAddr, NetAddr, NetType};
 use std::any::Any;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -339,6 +339,8 @@ pub struct RteHooks {
     pub route_info: Option<fn(&Core, &Rte, &mut String)>,
     /// Text of a dynamic attribute (`get_attr`).
     pub attr_text: Option<fn(&Core, &Eattr) -> AttrText>,
+    /// Peer address associated with a route source, used when `from` is stripped from stored routes.
+    pub get_from: Option<fn(&RteSrc) -> IpAddr>,
 }
 /// Selection of the best route in two levels: among routes of one group and then among the
 /// best ones of groups, as for deterministic MED.

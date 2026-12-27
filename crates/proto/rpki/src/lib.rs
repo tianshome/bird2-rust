@@ -54,6 +54,7 @@ pub static RPKI: ProtoClass = ProtoClass {
         igp_metric: None,
         route_info: None,
         attr_text: None,
+        get_from: None,
     },
     commands: &[],
     parse_global: None,

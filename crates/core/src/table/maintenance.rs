@@ -33,7 +33,14 @@ impl super::Table {
     fn position_to_prune(&self, slots: &[u32]) -> Option<usize> {
         let flags = RteFlags::DISCARD | RteFlags::MODIFY;
         let is_due = |r: &super::Rte| r.flags.intersects(flags) || self.flushing.iter().any(|ch| r.sender == *ch);
-        slots.iter().position(|s| self.fib.slot(*s).is_some_and(|n| n.routes.iter().any(is_due)))
+        let alias_due = |n: &super::Net| {
+            self.aliases.get(&n.addr).is_some_and(|v| {
+                v.iter().any(|a| {
+                    a.flags.contains(RteFlags::DISCARD) || self.flushing.iter().any(|ch| a.sender == *ch)
+                })
+            })
+        };
+        slots.iter().position(|s| self.fib.slot(*s).is_some_and(|n| n.routes.iter().any(is_due) || alias_due(n)))
     }
 }
 
@@ -49,6 +56,12 @@ impl Core {
         for r in self.tables[t].fib.iter_mut().flat_map(|n| n.routes.iter_mut()) {
             if r.sender == ch && r.flags.contains(on) && !r.flags.intersects(off) {
                 r.flags |= set;
+                found = true;
+            }
+        }
+        for a in self.tables[t].aliases.values_mut().flat_map(|v| v.iter_mut()) {
+            if a.sender == ch && a.flags.contains(on) && !a.flags.intersects(off) {
+                a.flags |= set;
                 found = true;
             }
         }
@@ -209,7 +222,7 @@ impl Core {
             rest = &rest[i + 1..];
             let Some(net) = self.tables[t].fib.slot(*slot) else { continue };
             // This is the usual case when a protocol goes down.
-            if let Some(r) = net.routes.sole() {
+            if let Some(r) = net.routes.sole().filter(|_| !self.tables[t].has_aliases(&net.addr)) {
                 let ch = r.sender(self);
                 if last.0 != ch {
                     let is_simple = self.channels.contains(ch) && !self.uses_mpls_map(ch);
@@ -234,6 +247,24 @@ impl Core {
     /// announced later.
     fn prune_net(&mut self, t: TableId, slot: u32, is_recording: bool) -> usize {
         let mut count = 0;
+        // Drop stale or flushing merged paths first so only live ones get promoted.
+        if let Some(addr) = self.tables[t].fib.slot(slot).map(|n| n.addr.clone()) {
+            let tab = &mut self.tables[t];
+            if let Some(list) = tab.aliases.get_mut(&addr) {
+                let flushing = &tab.flushing;
+                let before = list.len();
+                list.retain(|a| {
+                    let ch = self.channels.id_of(a.sender);
+                    !((a.flags.contains(RteFlags::DISCARD) || flushing.contains(&ch))
+                        && self.channels.contains(ch))
+                });
+                let removed = before - list.len();
+                tab.alias_count = tab.alias_count.saturating_sub(removed as u32);
+                if list.is_empty() {
+                    tab.aliases.remove(&addr);
+                }
+            }
+        }
         // Others may react by changes of the same network, therefore it is examined
         // again after each step.
         while let Some(net) = self.tables[t].fib.slot(slot) {
@@ -245,6 +276,14 @@ impl Core {
             // From the worst one, so others do not hear about routes which are chosen just
             // for a moment. For the same reason, many of them take less time.
             if let Some(i) = net.routes.last_position(is_removable) {
+                let r = &net.routes[i];
+                let addr = net.addr.clone();
+                if self.tables[t].has_aliases_for(&addr, &r.src) {
+                    let (src, attrs, ch) = (r.src.clone(), r.attrs.clone(), r.sender(self));
+                    let is_labelled = self.uses_mpls_map(ch);
+                    self.rte_alias_promote(t, &addr, &src, &attrs, is_labelled);
+                    continue;
+                }
                 self.rte_discard_at(t, slot, i, is_recording);
             } else if let Some(r) = net.routes.iter().find(|r| r.flags.contains(RteFlags::MODIFY)) {
                 // This removes the flag.

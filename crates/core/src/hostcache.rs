@@ -387,7 +387,7 @@ impl Core {
 }
 
 /// Labels of a recursive route which it had before its next hop was resolved.
-fn own_labels(a: &Rta) -> &[u32] {
+pub(crate) fn own_labels(a: &Rta) -> &[u32] {
     let Some(nh) = a.nh.first() else { return &[] };
     &nh.labels[nh.labels.len().saturating_sub(nh.labels_orig as usize)..]
 }

@@ -355,6 +355,9 @@ impl Parser<'_> {
                 trie_used: false,
                 min_settle_time: Btime::secs(1),
                 max_settle_time: Btime::secs(20),
+                strip_from: false,
+                merge_paths: false,
+                merge_keep_attrs: false,
             }),
             table: Cell::new(TableId::NONE),
             krt_attached: Default::default(),
@@ -370,6 +373,13 @@ impl Parser<'_> {
         const TRIE_TYPES: NetMask = NetMask::IP.or(NetMask::VPN).or(NetMask::ROA).or(NetType::Ip6Sadr.mask());
         if self.eat_kw("sorted")? {
             o.sorted = self.bool()?;
+        } else if self.eat_kws(&["strip", "from"])? {
+            o.strip_from = self.bool()?;
+        } else if self.eat_kws(&["merge", "hostentry", "paths"])? {
+            let on = self.bool()?;
+            let keep = self.eat_kws(&["keep", "attributes"])?;
+            o.merge_paths = on;
+            o.merge_keep_attrs = on && keep;
         } else if self.eat_kw("debug")? {
             o.debug = self.debug_mask()?;
         } else if self.eat_kw("trie")? {

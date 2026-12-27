@@ -68,6 +68,7 @@ pub static RIP: ProtoClass = ProtoClass {
         igp_metric: Some(igp_metric),
         route_info: Some(route_info),
         attr_text: Some(attr_text),
+        get_from: None,
     },
     commands: show::COMMANDS,
     parse_global: None,

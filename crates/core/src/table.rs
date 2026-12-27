@@ -36,7 +36,7 @@ use crate::trie::Trie;
 use crate::{log_err, log_trace, Core};
 pub(crate) use announce::Change;
 pub(crate) use batch::Batch;
-use bird_lib::{bits::Hmap, time::ShortTime, Btime, NetAddr, NetType};
+use bird_lib::{bits::Hmap, time::ShortTime, Btime, IpAddr, NetAddr, NetType};
 pub(crate) use maintenance::NETS_PER_RUN;
 use lengths::LengthIndex;
 use targets::{Heard, TargetIndex};
@@ -121,6 +121,14 @@ impl Rte {
             && Rc::ptr_eq(&self.src, &o.src)
             && self.flags == o.flags
     }
+    /// Peer address of the route, recovering it from the route source if stripped from `attrs`.
+    pub fn sender_from(&self) -> IpAddr {
+        if !self.attrs.from.is_zero() {
+            self.attrs.from
+        } else {
+            self.src.class.rte.get_from.map_or(IpAddr::NONE, |f| f(&self.src))
+        }
+    }
     /// Attributes for modification; copies them when shared.
     pub fn attrs_mut(&mut self) -> &mut Rta {
         Rta::make_mut(&mut self.attrs)
@@ -180,6 +188,12 @@ pub struct TableOpts {
     pub trie_used: bool,
     pub min_settle_time: Btime,
     pub max_settle_time: Btime,
+    /// Drop the per-peer `from` attribute from stored BGP routes so identical paths share attributes.
+    pub strip_from: bool,
+    /// Merge BGP paths sharing the same resolved hostentry into lightweight aliases.
+    pub merge_paths: bool,
+    /// Retain per-alias stored attributes for exact promotion (needed by route reflectors).
+    pub merge_keep_attrs: bool,
 }
 
 /// Mode of route announcements to a channel.
@@ -353,6 +367,19 @@ pub(crate) struct Walk {
     pub(crate) changed: usize,
 }
 
+/// Maximum merged aliases stored per primary route; past this limit, routes are stored normally.
+pub(crate) const RTE_ALIAS_LIMIT: usize = 64;
+
+/// A BGP path merged into another stored route that shares the same resolved hostentry.
+pub(crate) struct RteAlias {
+    pub(crate) src: Rc<RteSrc>,
+    pub(crate) primary: Rc<RteSrc>,
+    pub(crate) sender: ShortId<Channel>,
+    /// Own stored attributes when `merge_keep_attrs` is enabled, or `None` to reuse primary's.
+    pub(crate) attrs: Option<Rc<Rta>>,
+    pub(crate) flags: RteFlags,
+}
+
 pub struct Table {
     pub name: String,
     pub addr_type: NetType,
@@ -378,6 +405,12 @@ pub struct Table {
     pub debug: u32,
     /// Routes are ordered completely, not just the best one.
     pub sorted: bool,
+    pub strip_from: bool,
+    pub merge_paths: bool,
+    pub merge_keep_attrs: bool,
+    /// Merged path aliases keyed by network address (keeps `Net` at 64 bytes).
+    pub(crate) aliases: HashMap<NetAddr, Vec<RteAlias>>,
+    pub(crate) alias_count: u32,
     pub use_count: u32,
     pub rt_count: u32,
     /// Private table of a protocol, such as an import table.
@@ -437,6 +470,14 @@ pub enum Aspa {
 }
 
 impl Table {
+    pub fn has_aliases(&self, n: &NetAddr) -> bool {
+        self.aliases.get(n).is_some_and(|v| !v.is_empty())
+    }
+    pub(crate) fn has_aliases_for(&self, n: &NetAddr, primary: &Rc<RteSrc>) -> bool {
+        self.aliases
+            .get(n)
+            .is_some_and(|v| v.iter().any(|a| Rc::ptr_eq(&a.primary, primary)))
+    }
     pub fn is_ip(&self) -> bool {
         self.addr_type.is_ip()
     }
@@ -502,6 +543,8 @@ impl Table {
             return false;
         }
         (self.fib, self.rt_count) = (Fib::default(), 0);
+        self.aliases.clear();
+        self.alias_count = 0;
         (self.trie, self.lengths) = (self.trie.is_some().then(Trie::new), LengthIndex::default());
         self.trie_refs.clear();
         self.id_map = Hmap::new();
@@ -556,6 +599,11 @@ impl Core {
             channels: vec![],
             debug: opts.debug,
             sorted: opts.sorted,
+            strip_from: opts.strip_from,
+            merge_paths: opts.merge_paths,
+            merge_keep_attrs: opts.merge_keep_attrs,
+            aliases: HashMap::new(),
+            alias_count: 0,
             use_count: 0,
             rt_count: 0,
             internal: opts.internal,
@@ -681,6 +729,9 @@ impl Core {
         new.table.set(t);
         tab.name = new.name.clone();
         tab.debug = opts.debug;
+        tab.strip_from = opts.strip_from;
+        tab.merge_paths = opts.merge_paths;
+        tab.merge_keep_attrs = opts.merge_keep_attrs;
         drop(opts);
         // The old configuration still refers to the table too, because filters of
         // protocols being stopped may need it.

@@ -50,6 +50,7 @@ pub static KERNEL: ProtoClass = ProtoClass {
         igp_metric: None,
         route_info: None,
         attr_text: Some(attr_text),
+        get_from: None,
     },
     commands: &[],
     parse_global: None,
