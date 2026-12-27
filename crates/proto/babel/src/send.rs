@@ -186,11 +186,14 @@ impl BabelIface {
     /// `babel_build_ihu`
     fn ihu(&self, n: &BabelNeighbor) -> Message {
         let timestamps = n.last_timestamp.filter(|_| self.cf.send_timestamps);
+        let owd = (n.owd_rx_valid && n.clock_skew_valid && self.cf.send_timestamps)
+            .then(|| n.sowd_rx.to_us() as u32);
         Message::Ihu {
             to: Some(n.addr),
             rxcost: n.rxcost,
             interval: self.cf.ihu_interval,
             timestamps: timestamps.map(|(sent, received)| (sent, clock(received))),
+            owd,
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Neighbors and the cost of links to them (RFC 8966, sections 3.4 and A).
 
 use crate::auth::PeerAuth;
-use crate::config::{IfaceConfig, IfaceType};
+use crate::config::{IfaceConfig, IfaceType, LatencyMode};
 use crate::iface::IfaceId;
 use crate::packet::{Seqno, INFINITY};
 use crate::table::EntrySet;
@@ -64,6 +64,17 @@ pub struct BabelNeighbor {
     pub srtt: Btime,
     /// Time of its last sample.
     rtt_measured: Btime,
+    /// Smoothed one-way delay from neighbor to us, computed using clock skew.
+    pub sowd_rx: Btime,
+    /// Smoothed one-way delay from us to neighbor, reported in neighbor's IHU.
+    pub sowd_tx: Btime,
+    /// Estimated clock skew (local clock minus neighbor clock) in microseconds.
+    pub sclock_skew: i64,
+    pub owd_rx_valid: bool,
+    pub owd_tx_valid: bool,
+    pub clock_skew_valid: bool,
+    /// Time of the last `sowd_tx` sample.
+    owd_measured: Btime,
     pub auth: PeerAuth,
     /// Limit of changes of the cost, and the time of one which had to be postponed.
     cost_changes: RateLimit,
@@ -89,6 +100,13 @@ impl BabelNeighbor {
             last_timestamp: None,
             srtt: Btime::ZERO,
             rtt_measured: Btime::ZERO,
+            sowd_rx: Btime::ZERO,
+            sowd_tx: Btime::ZERO,
+            sclock_skew: 0,
+            owd_rx_valid: false,
+            owd_tx_valid: false,
+            clock_skew_valid: false,
+            owd_measured: Btime::ZERO,
             auth: PeerAuth::default(),
             cost_changes: COST_CHANGES,
             cost_change: None,
@@ -100,6 +118,9 @@ impl BabelNeighbor {
         (self.multicast, self.unicast) = (HelloHistory::default(), HelloHistory::default());
         (self.txcost, self.ihu_expiry) = (INFINITY, None);
         (self.last_timestamp, self.srtt) = (None, Btime::ZERO);
+        (self.sowd_rx, self.sowd_tx, self.sclock_skew) = (Btime::ZERO, Btime::ZERO, 0);
+        (self.owd_rx_valid, self.owd_tx_valid, self.clock_skew_valid) = (false, false, false);
+        self.owd_measured = Btime::ZERO;
         self.initial_expiry = Some(now + INITIAL_TIMEOUT);
     }
     fn histories(&self) -> [&HelloHistory; 2] {
@@ -143,10 +164,30 @@ impl BabelNeighbor {
         }
     }
 
-    /// Update the round trip time by timestamps from an IHU: when our hello was
-    /// sent, and when it was received by the clock of the neighbor.
+    /// Record a Hello timestamp and, once clock skew is known, update `sowd_rx`.
+    pub fn receive_hello_timestamp(&mut self, msg_tstamp: u32, pkt_received: Btime, decay: u32) {
+        self.last_timestamp = Some((msg_tstamp, pkt_received));
+        if !self.clock_skew_valid {
+            return;
+        }
+        // Wrapping 32-bit difference avoids overflow after ~71.5 minutes of uptime.
+        let owd_sample = (clock(pkt_received).wrapping_sub(msg_tstamp) as i32 as i64) - self.sclock_skew;
+        if (0..=MAX_RTT.to_us()).contains(&owd_sample) {
+            let decay = i64::from(decay);
+            let us = if self.owd_rx_valid {
+                (decay * owd_sample + (256 - decay) * self.sowd_rx.to_us()) / 256
+            } else {
+                owd_sample
+            };
+            self.sowd_rx = Btime::micros(us);
+            self.owd_rx_valid = true;
+        }
+    }
+
+    /// Update the round trip time and NTP-style clock skew estimate by timestamps
+    /// from an IHU: when our hello was sent, and when it was received by the neighbor.
     pub fn receive_timestamps(&mut self, sent: u32, received: u32, now: Btime, decay: u32) -> Option<Btime> {
-        let (hello, _) = self.last_timestamp?;
+        let (hello, last_received) = self.last_timestamp?;
         // How long the neighbor waited with the reply, and the whole time.
         let difference = |a: u32, b: u32| Btime::micros((a.wrapping_sub(b) as i32).into());
         let (waiting, total) = (difference(hello, received), difference(clock(now), sent));
@@ -154,19 +195,55 @@ impl BabelNeighbor {
             return None;
         }
         let sample = (total - waiting).max(Btime::ZERO);
+        let decay_i = i64::from(decay);
         self.srtt = if self.srtt.is_zero() {
             sample
         } else {
-            let decay = i64::from(decay);
-            (sample * decay + self.srtt * (256 - decay)) / 256
+            (sample * decay_i + self.srtt * (256 - decay_i)) / 256
         };
         self.rtt_measured = now;
+        // NTP 4-timestamp skew: ((T1 - T2) + (T4 - T3)) / 2, local={T1,T4}, remote={T2,T3}.
+        let d1 = sent.wrapping_sub(received) as i32 as i64;
+        let d2 = clock(last_received).wrapping_sub(hello) as i32 as i64;
+        let skew_sample = (d1 + d2) / 2;
+        self.sclock_skew = if self.clock_skew_valid {
+            (decay_i * skew_sample + (256 - decay_i) * self.sclock_skew) / 256
+        } else {
+            skew_sample
+        };
+        self.clock_skew_valid = true;
         Some(sample)
     }
+
+    /// Record the one-way delay from us to the neighbor reported in an IHU.
+    pub fn receive_owd(&mut self, owd_us: u32, now: Btime, decay: u32) {
+        let owd_sample = i64::from(owd_us);
+        if !(0..=MAX_RTT.to_us()).contains(&owd_sample) {
+            return;
+        }
+        let decay = i64::from(decay);
+        let us = if self.owd_tx_valid {
+            (decay * owd_sample + (256 - decay) * self.sowd_tx.to_us()) / 256
+        } else {
+            owd_sample
+        };
+        self.sowd_tx = Btime::micros(us);
+        self.owd_tx_valid = true;
+        self.owd_measured = now;
+    }
+
     /// The neighbor may have stopped to send timestamps.
     pub fn forget_old_rtt(&mut self, now: Btime) {
         if self.rtt_measured + RTT_VALIDITY < now {
             self.srtt = Btime::ZERO;
+            self.clock_skew_valid = false;
+            self.sclock_skew = 0;
+            self.owd_rx_valid = false;
+            self.sowd_rx = Btime::ZERO;
+        }
+        if self.owd_measured + RTT_VALIDITY < now {
+            self.owd_tx_valid = false;
+            self.sowd_tx = Btime::ZERO;
         }
     }
 }
@@ -319,12 +396,26 @@ impl BabelNeighbor {
             unusable
         }
     }
-    /// Cost of a long round trip time.
-    fn rtt_cost(&self, cf: &IfaceConfig) -> u16 {
-        if self.srtt <= cf.rtt_min {
+    /// Select the latency sample used for cost penalties according to `mode`.
+    fn latency_sample(&self, mode: LatencyMode) -> (Btime, &'static str) {
+        if mode == LatencyMode::Owd {
+            if self.owd_tx_valid {
+                return (self.sowd_tx, "OWD");
+            }
+            if !self.srtt.is_zero() {
+                return (self.srtt, "RTT");
+            }
+        } else if !self.srtt.is_zero() {
+            return (self.srtt, "RTT");
+        }
+        (Btime::ZERO, "none")
+    }
+    /// Cost of a latency sample (`srtt` or `sowd_tx`).
+    fn latency_cost(&self, cf: &IfaceConfig, lat: Btime) -> u16 {
+        if cf.rtt_cost == 0 || lat <= cf.rtt_min {
             return 0;
         }
-        let part = (self.srtt.min(cf.rtt_max) - cf.rtt_min).to_us();
+        let part = (lat.min(cf.rtt_max) - cf.rtt_min).to_us();
         let whole = (cf.rtt_max - cf.rtt_min).to_us().max(1);
         (i64::from(cf.rtt_cost) * part / whole) as u16
     }
@@ -376,17 +467,18 @@ impl Babel {
         let mut costs = Costs { rx: INFINITY, tx: INFINITY };
         if ifa.is_up {
             costs = n.costs(&ifa.cf);
-            let rtt_cost = n.rtt_cost(&ifa.cf);
-            if rtt_cost > 0 && n.is_heard() {
-                costs.tx = costs.tx.saturating_add(rtt_cost);
+            let (lat, kind) = n.latency_sample(ifa.cf.latency_mode);
+            let lat_cost = n.latency_cost(&ifa.cf, lat);
+            if lat_cost > 0 && n.is_heard() {
+                costs.tx = costs.tx.saturating_add(lat_cost);
                 trace!(
                     core,
                     self.id,
                     D_EVENTS,
-                    "Added RTT cost {rtt_cost} to nbr {} on {} with srtt {} ms",
+                    "Added {kind} latency cost {lat_cost} to nbr {} on {} with sample {} ms",
                     n.addr,
                     ifa.iface.name,
-                    n.srtt * 1000
+                    lat * 1000
                 );
             }
         }
@@ -617,9 +709,51 @@ mod tests {
         let cost = |srtt| {
             let mut n = neighbor(&[1], &[]);
             n.srtt = srtt;
-            n.rtt_cost(&cf)
+            let (lat, _) = n.latency_sample(LatencyMode::Rtt);
+            n.latency_cost(&cf, lat)
         };
         assert_eq!([cost(Btime::ZERO), cost(S), cost(S * 6)], [0, 0, 30000]);
         assert_eq!([cost(S * 11), cost(S * 600)], [60000, 60000]);
+    }
+
+    #[test]
+    fn asymmetric_owd_and_clock_skew() {
+        // Local clock is ahead of remote clock by +500_000 us.
+        // Forward delay (local -> remote) = 40_000 us; reverse delay (remote -> local) = 10_000 us.
+        let skew = 500_000_i64;
+        let t1 = 1_000_000_u32;
+        let t2 = (i64::from(t1) - skew + 40_000) as u32;
+        let t3 = t2.wrapping_add(200_000);
+        let t4 = Btime::micros(i64::from(t3) + skew + 10_000);
+
+        let mut n = neighbor(&[1], &[]);
+        // First exchange establishes clock skew (includes asymmetry (d_rev - d_fwd)/2 = -15_000 us).
+        n.receive_hello_timestamp(t3, t4, 256);
+        assert!(!n.owd_rx_valid);
+        assert_eq!(n.receive_timestamps(t1, t2, t4, 256), Some(Btime::micros(50_000)));
+        assert!(n.clock_skew_valid);
+        assert_eq!(n.sclock_skew, skew - 15_000);
+
+        // Next hello produces owd_rx = d_rev - (d_rev - d_fwd)/2 = RTT/2 in NTP 4-timestamp model
+        // when clocks are symmetric; when peer reports its measured owd in IHU, sowd_tx stores it directly.
+        n.receive_hello_timestamp(t3.wrapping_add(1_000_000), t4 + Btime::secs(1), 256);
+        assert!(n.owd_rx_valid);
+        assert_eq!(n.sowd_rx, Btime::micros(25_000));
+
+        // Peer explicitly reports 40 ms OWD in IHU sub-TLV 4.
+        n.receive_owd(40_000, t4, 256);
+        assert!(n.owd_tx_valid);
+        assert_eq!(n.sowd_tx, Btime::micros(40_000));
+        assert_eq!(n.latency_sample(LatencyMode::Owd), (Btime::micros(40_000), "OWD"));
+        assert_eq!(n.latency_sample(LatencyMode::Rtt), (Btime::micros(50_000), "RTT"));
+
+        // Out-of-range OWD sample is ignored.
+        n.receive_owd(u32::MAX, t4, 256);
+        assert_eq!(n.sowd_tx, Btime::micros(40_000));
+
+        // Expiration drops OWD and skew alongside RTT.
+        n.forget_old_rtt(t4 + RTT_VALIDITY + Btime::micros(1));
+        assert!(!n.owd_tx_valid && !n.owd_rx_valid && !n.clock_skew_valid);
+        assert_eq!(n.latency_sample(LatencyMode::Owd), (Btime::ZERO, "none"));
     }
 }

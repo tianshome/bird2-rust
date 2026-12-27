@@ -66,6 +66,8 @@ protocol babel b1 {
     rtt decay 1;
     rtt decay 256;
     send timestamps;
+    latency mode owd;
+    latency mode rtt;
     password "abc" { id 1; algorithm hmac sha512; };
     password "def" { algorithm blake2s128; };
   };

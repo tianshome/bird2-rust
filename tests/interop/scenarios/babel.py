@@ -172,7 +172,7 @@ def test_rtt(lab, a, b):
     tunnel = FAST + "type tunnel; rtt min 1 us; rtt max 2 us; rtt cost 1000; rtt decay 128;"
     n1, n2 = pair(lab, a, b, config(1, iface=tunnel), config(2, iface=FAST))
     lab.wait(lambda: has(n1, "10.2.0.0/16", "metric: 1096") and has(n2, "10.1.0.0/16", "metric: 96"), 15, "routes")
-    check(re.search(r"Added RTT cost 1000 to nbr fe80::\S+ on to-n2 with srtt \d+\.\d{3} ms", n1.log()), "a message")
+    check(re.search(r"Added (?:OWD|RTT) latency cost 1000 to nbr fe80::\S+ on to-n2 with sample \d+\.\d{3} ms|Added RTT cost 1000 to nbr fe80::\S+ on to-n2 with srtt \d+\.\d{3} ms", n1.log()), "a message")
     n2.reconfigure(config(2, iface=FAST + "send timestamps off;"))
     n1.reconfigure(config(1, iface=FAST))
     lab.wait(lambda: has(n1, "10.2.0.0/16", "metric: 96"), 15, "a route without the additional cost")

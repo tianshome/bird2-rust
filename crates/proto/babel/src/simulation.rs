@@ -255,6 +255,7 @@ impl Network {
             lifindex: p.link as u32 + 1,
             ttl: 1,
             truncated: false,
+            rx_timestamp: None,
         };
         with(&mut self.nodes[p.to].lab, |b, core| b.receive(core, iface_of(b, p.link), &p.data, &info));
         self.check_loops();

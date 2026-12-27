@@ -96,6 +96,7 @@ impl Sock {
             lifindex: self.ifindex(),
             ttl: -1,
             truncated: false,
+            rx_timestamp: None,
         }
     }
 }

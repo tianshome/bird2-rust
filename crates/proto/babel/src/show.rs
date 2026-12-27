@@ -111,7 +111,7 @@ impl Babel {
         cli_msg!(
             cli,
             -1024,
-            "{:<25} {:<10} {:>6} {:>6} {:>6} {:>7} {:>4} {:>9}",
+            "{:<25} {:<10} {:>6} {:>6} {:>6} {:>7} {:>4} {:>9} {:>9}",
             "IP address",
             "Interface",
             "Metric",
@@ -119,14 +119,20 @@ impl Babel {
             "Hellos",
             "Expires",
             "Auth",
-            "RTT (ms)"
+            "RTT (ms)",
+            "OWD (ms)"
         );
         for i in self.chosen_ifaces(pattern) {
             for n in i.neighbors.iter().filter_map(|n| self.neighbors.get(*n)) {
+                let owd = if n.owd_tx_valid {
+                    format!("{}", n.sowd_tx * 1000)
+                } else {
+                    "-".to_string()
+                };
                 cli_msg!(
                     cli,
                     -1024,
-                    "{:<25} {:<10} {:>6} {:>6} {:>6} {:>7} {:<4} {:>9}",
+                    "{:<25} {:<10} {:>6} {:>6} {:>6} {:>7} {:<4} {:>9} {:>9}",
                     n.addr,
                     i.iface.name,
                     n.cost,
@@ -134,7 +140,8 @@ impl Babel {
                     n.hellos(),
                     remaining(core, n.next_expiry()),
                     if n.auth.has_passed { "Yes" } else { "No" },
-                    n.srtt * 1000
+                    n.srtt * 1000,
+                    owd
                 );
             }
         }

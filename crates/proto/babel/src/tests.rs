@@ -27,7 +27,7 @@ fn hello(seqno: u16) -> Message {
     Message::Hello { is_unicast: false, seqno: Seqno(seqno), interval: Btime::secs(4), timestamp: None }
 }
 fn ihu(rxcost: u16) -> Message {
-    Message::Ihu { to: Some(ip(LOCAL)), rxcost, interval: Btime::secs(12), timestamps: None }
+    Message::Ihu { to: Some(ip(LOCAL)), rxcost, interval: Btime::secs(12), timestamps: None, owd: None }
 }
 fn update(n: &str, router_id: u64, seqno: u16, metric: u16) -> Message {
     Message::Update(Update {
@@ -83,7 +83,7 @@ impl Router {
     fn receive_packet(&mut self, from: &str, to: &str, pkt: &[u8]) {
         let id = self.iface;
         let info =
-            RxInfo { faddr: ip(from), fport: 6696, laddr: ip(to), lifindex: 1, ttl: 1, truncated: false };
+            RxInfo { faddr: ip(from), fport: 6696, laddr: ip(to), lifindex: 1, ttl: 1, truncated: false, rx_timestamp: None };
         self.with(|p, core| p.receive(core, id, pkt, &info));
     }
     fn receive(&mut self, from: &str, messages: &[Message]) {
@@ -237,7 +237,7 @@ fn routes_with_different_intervals() {
         N2,
         &[
             Message::Hello { is_unicast: false, seqno: Seqno(1), interval: forever, timestamp: None },
-            Message::Ihu { to: Some(ip(LOCAL)), rxcost: 96, interval: forever, timestamps: None },
+            Message::Ihu { to: Some(ip(LOCAL)), rxcost: 96, interval: forever, timestamps: None, owd: None },
         ],
     );
     let every = |n, seconds| {
@@ -743,6 +743,7 @@ impl Mesh {
                 lifindex: index,
                 ttl: 1,
                 truncated: false,
+                rx_timestamp: None,
             };
             for (_, pkt) in packets {
                 Mesh::with(other, |p, core| p.receive(core, find(p), &pkt, &info));
@@ -1200,7 +1201,7 @@ fn expired_distances() {
             timestamp: None,
         };
         let Message::Ihu { to, rxcost, .. } = ihu(96) else { unreachable!() };
-        r.receive(from, &[hello, Message::Ihu { to, rxcost, interval: Btime::secs(600), timestamps: None }]);
+        r.receive(from, &[hello, Message::Ihu { to, rxcost, interval: Btime::secs(600), timestamps: None, owd: None }]);
         r.receive(from, routes);
     };
     lasting(N3, &mut r, &[with_interval(update("10.1.0.0/16", 5, 7, 150))]);
@@ -1262,4 +1263,39 @@ fn reconfiguration_is_announced() {
     assert!(sent.iter().any(|m| matches!(m.1, Message::Ihu { rxcost: 300, .. })), "{sent:?}");
     let has_next_hop = |m: &Message| matches!(m, Message::Update(u) if u.next_hop == ip("10.0.0.9"));
     assert!(sent.iter().any(|m| has_next_hop(&m.1)), "{sent:?}");
+}
+
+#[test]
+fn owd_and_show_neighbors() {
+    let mut r = Router::new("type tunnel; rtt min 5 ms; rtt max 105 ms; rtt cost 1000; rtt decay 256;", CHANNELS);
+    let show = r.lab.cli("show babel neighbors");
+    assert!(show.contains("RTT (ms)") && show.contains("OWD (ms)"), "{show}");
+
+    // Receive Hello+IHU carrying timestamps and an explicit 45 ms OWD sub-TLV 4.
+    let now = r.lab.core.now();
+    let t_now = crate::neighbor::clock(now);
+    let hello_m = Message::Hello {
+        is_unicast: false,
+        seqno: Seqno(1),
+        interval: Btime::secs(4),
+        timestamp: Some(t_now),
+    };
+    let ihu_m = Message::Ihu {
+        to: Some(ip(LOCAL)),
+        rxcost: 96,
+        interval: Btime::secs(12),
+        timestamps: Some((t_now.wrapping_sub(20_000), t_now)),
+        owd: Some(45_000),
+    };
+    r.receive(N2, &[hello_m, ihu_m]);
+    let show = r.lab.cli("show babel neighbors");
+    // In OWD mode, 45 ms OWD gives penalty 1000 * (45 - 5) / 100 = 400 -> cost 96 + 400 = 496.
+    assert!(show.contains("496") && show.contains("45.000"), "{show}");
+
+    // Switching to latency mode rtt uses 20 ms SRTT -> penalty 1000 * (20 - 5) / 100 = 150 -> cost 246.
+    r.lab.configure(&format!(
+        "ipv6 sadr table s6; protocol babel b {{ {CHANNELS} interface \"eth*\" {{ type tunnel; rtt min 5 ms; rtt max 105 ms; rtt cost 1000; rtt decay 256; latency mode rtt; }}; }}"
+    ));
+    let show = r.lab.cli("show babel neighbors");
+    assert!(show.contains("246") && show.contains("45.000"), "{show}");
 }

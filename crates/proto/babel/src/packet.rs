@@ -40,6 +40,7 @@ pub mod tlv {
 }
 mod subtlv {
     pub const TIMESTAMP: u8 = 3;
+    pub const OWD: u8 = 4;
     /// Without understanding of such ones, the whole TLV has to be ignored. Others
     /// are optional, like the diversity (type 2), which is not used here.
     pub const MANDATORY: u8 = 128;
@@ -102,6 +103,8 @@ pub enum Message {
         interval: Btime,
         /// Timestamp of the last hello and the time when it was received.
         timestamps: Option<(u32, u32)>,
+        /// Measured one-way delay from the sender's peer to the sender, in microseconds.
+        owd: Option<u32>,
     },
     Update(Update),
     /// `None` for all routes.
@@ -237,7 +240,6 @@ pub struct Parser {
     prefix4: Option<[u8; 4]>,
     prefix4_via6: Option<[u8; 4]>,
     prefix6: Option<[u8; 16]>,
-    has_hello_timestamp: bool,
 }
 
 impl Parser {
@@ -250,7 +252,6 @@ impl Parser {
             prefix4: None,
             prefix4_via6: None,
             prefix6: None,
-            has_hello_timestamp: false,
         }
     }
 
@@ -429,6 +430,7 @@ impl Parser {
             let r = &mut Reader::new(t.value);
             match t.ty {
                 subtlv::TIMESTAMP => self.read_timestamp(r, m)?,
+                subtlv::OWD => read_owd(r, m)?,
                 subtlv::SOURCE_PREFIX => read_source_prefix(r, m)?,
                 ty if ty >= subtlv::MANDATORY => return Err(Refusal::Ignore),
                 _ => {}
@@ -441,14 +443,9 @@ impl Parser {
         match m {
             Message::Hello { timestamp, .. } => {
                 *timestamp = Some(r.u32()?);
-                self.has_hello_timestamp = true;
             }
             Message::Ihu { timestamps, .. } => {
-                let received = (r.u32()?, r.u32()?);
-                // A round trip time is computed from both messages of one packet.
-                if self.has_hello_timestamp {
-                    *timestamps = Some(received);
-                }
+                *timestamps = Some((r.u32()?, r.u32()?));
             }
             _ => return Err(Refusal::Error),
         }
@@ -505,7 +502,17 @@ fn read_ihu(r: &mut Reader<'_>) -> Parsed<Message> {
         ae::IP4_VIA_IP6 => return Err(Refusal::Error),
         _ => return Err(Refusal::Ignore),
     };
-    Ok(Message::Ihu { to, rxcost, interval, timestamps: None })
+    Ok(Message::Ihu { to, rxcost, interval, timestamps: None, owd: None })
+}
+
+fn read_owd(r: &mut Reader<'_>, m: &mut Message) -> Parsed<()> {
+    match m {
+        Message::Ihu { owd, .. } => {
+            *owd = Some(r.u32()?);
+            Ok(())
+        }
+        _ => Err(Refusal::Error),
+    }
 }
 
 /// `babel_read_source_prefix` (RFC 9079)
@@ -622,7 +629,7 @@ impl Writer {
                     }
                 })
             }
-            Message::Ihu { to, rxcost, interval, timestamps } => put_tlv(&mut self.buf, tlv::IHU, |b| {
+            Message::Ihu { to, rxcost, interval, timestamps, owd } => put_tlv(&mut self.buf, tlv::IHU, |b| {
                 let to = to.filter(|a| a.is_link_local());
                 b.p8(if to.is_some() { ae::IP6_LL } else { ae::WILDCARD });
                 b.p8(0);
@@ -636,6 +643,9 @@ impl Writer {
                         b.p32(*hello);
                         b.p32(*received);
                     });
+                }
+                if let Some(val) = owd {
+                    put_tlv(b, subtlv::OWD, |b| b.p32(*val));
                 }
             }),
             Message::Update(u) => self.write_update(u),
@@ -842,8 +852,8 @@ mod tests {
             Message::Ack { nonce: 0x1234 },
             Message::Hello { is_unicast: false, seqno: Seqno(5), interval, timestamp: Some(77) },
             Message::Hello { is_unicast: true, seqno: Seqno(6), interval: Btime::ZERO, timestamp: None },
-            Message::Ihu { to: Some(ip("fe80::2")), rxcost: 96, interval, timestamps: Some((1, 2)) },
-            Message::Ihu { to: None, rxcost: INFINITY, interval, timestamps: None },
+            Message::Ihu { to: Some(ip("fe80::2")), rxcost: 96, interval, timestamps: Some((1, 2)), owd: Some(1234) },
+            Message::Ihu { to: None, rxcost: INFINITY, interval, timestamps: None, owd: None },
             update(net6("2001:db8:1::", 48), 0, SENDER),
             update(net6("2001:db8:1:8000::", 49), 100, "fe80::9"),
             update(net6("2001:db8::", 32), 100, "fe80::9"),
@@ -991,9 +1001,14 @@ mod tests {
         let (m, f) = parse_body(&format!("{prefix} 0302 0002 080b 0100 1001 0064 0001 ffff 01"));
         assert_eq!((m.len(), f), (2, vec![]));
         assert!(matches!(&m[1], Message::Update(u) if u.net == Some(net4("10.1.0.0", 16))));
-        // Timestamps in IHU need a hello.
-        let (m, _) = parse_body("0510 0000 0060 0064 0308 00000001 00000002");
-        assert!(matches!(m[0], Message::Ihu { timestamps: None, .. }));
+        // Standalone IHU timestamps are accepted (matches BIRD 3.4 OWD patch).
+        let (m, f) = parse_body("0510 0000 0060 0064 0308 00000001 00000002");
+        assert!(matches!(m[0], Message::Ihu { timestamps: Some((1, 2)), owd: None, .. }) && f.is_empty());
+        // OWD sub-TLV on IHU is parsed; truncated or on non-IHU is a parse error.
+        let (m, f) = parse_body("050c 0000 0060 0064 0404 000003e8");
+        assert!(matches!(m[0], Message::Ihu { owd: Some(1000), .. }) && f.is_empty());
+        assert_eq!(parse_body("050b 0000 0060 0064 0403 000003").1, [Fault::Parse(5, 4)]);
+        assert_eq!(parse_body("040c 0000 0001 0001 0404 000003e8").1, [Fault::Parse(4, 4)]);
         // Source-specific networks are ignored without a table for them.
         assert_eq!(parse_body("0905 0200 8001 08"), (vec![], vec![Fault::Parse(9, 4)]));
         assert_eq!(parse_body("0906 0200 8002 0820"), (vec![], vec![]));

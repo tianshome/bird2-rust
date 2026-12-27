@@ -6,6 +6,7 @@ use crate::proc::max_files;
 use crate::random::random_upto;
 use crate::tcp_auth::{add_ao_key, set_md5, AoKeySpec};
 use crate::{check, errno, errno_of};
+use bird_lib::time::Btime;
 use bird_lib::{Ip4, Ip6, IpAddr};
 use std::io;
 use std::mem::{size_of, zeroed};
@@ -108,6 +109,8 @@ bitflags::bitflags! {
         const PKTINFO = 0x800;
         /// Accept UDP datagrams without a checksum over IPv6.
         const UDP6_NO_CSUM_RX = 0x1000;
+        /// Request kernel receive timestamps on datagrams.
+        const TIMESTAMP = 0x2000;
     }
 }
 
@@ -123,6 +126,8 @@ pub struct RxInfo {
     pub ttl: i32,
     /// The datagram did not fit into the buffer.
     pub truncated: bool,
+    /// Kernel receive timestamp converted to monotonic time, valid with [`SkFlags::TIMESTAMP`].
+    pub rx_timestamp: Option<Btime>,
 }
 
 /// Address of one side of a connection.
@@ -455,6 +460,10 @@ pub fn setup(fd: BorrowedFd<'_>, spec: &mut SockSpec, warnings: &mut Vec<SkError
     if spec.flags.contains(SkFlags::TTL_RX) {
         set_int(fd, level, rx_ttl.0, 1, rx_ttl.1)?;
     }
+    if spec.flags.contains(SkFlags::TIMESTAMP) {
+        set_int(fd, libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, 1, "SO_TIMESTAMPNS")
+            .or_else(|_| set_int(fd, libc::SOL_SOCKET, libc::SO_TIMESTAMP, 1, "SO_TIMESTAMP"))?;
+    }
     if spec.kind.is_datagram() {
         // `IP_PMTUDISC_DONT` and its IPv6 counterpart have the same value.
         set_int(fd, level, mtu_disc.0, libc::IP_PMTUDISC_DONT, mtu_disc.1)?;
@@ -644,6 +653,7 @@ unsafe fn read_info(msg: &libc::msghdr, sa: &RawAddr) -> RxInfo {
         lifindex: 0,
         ttl: -1,
         truncated: msg.msg_flags & libc::MSG_TRUNC != 0,
+        rx_timestamp: None,
     };
     let mut cm = libc::CMSG_FIRSTHDR(msg);
     while !cm.is_null() {
@@ -748,6 +758,24 @@ unsafe fn read_cmsg(cm: *const libc::cmsghdr, info: &mut RxInfo) {
         (libc::SOL_IP, libc::IP_TTL) | (libc::SOL_IPV6, libc::IPV6_HOPLIMIT) => {
             if let Some(ttl) = data::<libc::c_int>(cm) {
                 info.ttl = ttl;
+            }
+        }
+        (libc::SOL_SOCKET, libc::SCM_TIMESTAMPNS) => {
+            if let Some(ts) = data::<libc::timespec>(cm) {
+                let rt = Btime::micros(
+                    (ts.tv_sec as i64).saturating_mul(1_000_000).saturating_add((ts.tv_nsec as i64) / 1000),
+                );
+                let mono = rt + (Btime::now_mono() - Btime::now_real());
+                info.rx_timestamp = Some(mono.max(Btime::micros(1)));
+            }
+        }
+        (libc::SOL_SOCKET, libc::SCM_TIMESTAMP) if info.rx_timestamp.is_none() => {
+            if let Some(tv) = data::<libc::timeval>(cm) {
+                let rt = Btime::micros(
+                    (tv.tv_sec as i64).saturating_mul(1_000_000).saturating_add(tv.tv_usec as i64),
+                );
+                let mono = rt + (Btime::now_mono() - Btime::now_real());
+                info.rx_timestamp = Some(mono.max(Btime::micros(1)));
             }
         }
         _ => {}

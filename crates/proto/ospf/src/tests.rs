@@ -113,7 +113,7 @@ impl Net {
     }
 
     fn receive(&mut self, i: usize, src: IpAddr, dst: IpAddr, data: &[u8]) {
-        let info = RxInfo { faddr: src, fport: 0, laddr: dst, lifindex: i as u32, ttl: 1, truncated: false };
+        let info = RxInfo { faddr: src, fport: 0, laddr: dst, lifindex: i as u32, ttl: 1, truncated: false, rx_timestamp: None };
         self.with(i, |p, core| {
             // Sockets are closed right after the end of a protocol
             let Some(ifa) = p.iface_list.first().copied() else { return };

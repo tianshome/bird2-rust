@@ -332,7 +332,7 @@ impl Babel {
         par.tos = Some(i.cf.tx_tos);
         par.priority = Some(i.cf.tx_priority);
         par.ttl = Some(1);
-        par.flags = SkFlags::LADDR_RX;
+        par.flags = SkFlags::LADDR_RX | SkFlags::TIMESTAMP;
         par.rx_queue = RX_QUEUE;
         par.hooks = SockHooks {
             rx: proto_rx(self.id, move |p: &mut Babel, core, _, data, info| {

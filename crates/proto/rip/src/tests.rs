@@ -66,6 +66,7 @@ impl Router {
             lifindex: index,
             ttl: 255,
             truncated: false,
+            rx_timestamp: None,
         };
         self.with(|p, core| p.receive(core, id, pkt, &info));
     }

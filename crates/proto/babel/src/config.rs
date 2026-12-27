@@ -64,6 +64,11 @@ pub enum IfaceType {
     Tunnel = 3,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LatencyMode {
+    Rtt,
+    Owd,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AuthType {
     None,
     Mac,
@@ -91,6 +96,8 @@ pub struct IfaceConfig {
     /// Weight of a new sample of the round trip time, in 1/256.
     pub rtt_decay: u32,
     pub send_timestamps: bool,
+    /// Metric source for latency penalties: one-way delay (default) or RTT.
+    pub latency_mode: LatencyMode,
     /// Zero for the MTU.
     pub rx_buffer: usize,
     /// Maximum length of packets with headers, zero for the MTU.
@@ -129,6 +136,7 @@ impl IfaceConfig {
             rtt_cost: 0,
             rtt_decay: RTT_DECAY,
             send_timestamps: true,
+            latency_mode: LatencyMode::Owd,
             rx_buffer: 0,
             tx_length: 0,
             tx_tos: IP_PREC_INTERNET_CONTROL,
@@ -258,6 +266,12 @@ fn parse_iface_item(p: &mut Parser<'_>, c: &mut IfaceConfig, rtt_cost: &mut Opti
         c.auth_type = AuthType::None;
     } else if p.eat_kw("rtt")? {
         parse_rtt(p, c, rtt_cost)?;
+    } else if p.eat_kws(&["latency", "mode"])? {
+        c.latency_mode = match p.one_of(&["rtt", "owd"])? {
+            Some(0) => LatencyMode::Rtt,
+            Some(_) => LatencyMode::Owd,
+            None => return p.syntax_error(),
+        };
     } else if p.at_password_list() {
         p.password_list(&mut c.passwords)?;
     } else {

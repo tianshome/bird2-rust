@@ -62,6 +62,7 @@ impl Babel {
     /// packet is damaged (`babel_process_packet`).
     fn process_packet(&mut self, core: &mut Core, id: IfaceId, info: &RxInfo, pkt: &[u8], b: &Body<'_>) {
         let from = info.faddr;
+        let received_time = info.rx_timestamp.unwrap_or_else(|| core.now());
         let name = self.ifaces[id].iface.name.clone();
         trace!(core, self.id, D_PACKETS, "Packet received from {from} via {name}");
         if !self.check_auth(core, id, info, pkt, b) {
@@ -70,7 +71,7 @@ impl Babel {
         let mut parser = Parser::new(from, self.is_sadr());
         let messages = parser.parse(b.body, |f| self.log_fault(core, id, from, f));
         for m in messages {
-            self.handle_message(core, id, from, m);
+            self.handle_message(core, id, from, received_time, m);
         }
     }
     fn log_fault(&mut self, core: &Core, id: IfaceId, from: IpAddr, f: Fault) {
@@ -204,7 +205,7 @@ impl Babel {
         }
     }
 
-    fn handle_message(&mut self, core: &mut Core, id: IfaceId, from: IpAddr, m: Message) {
+    fn handle_message(&mut self, core: &mut Core, id: IfaceId, from: IpAddr, received_time: Btime, m: Message) {
         match m {
             Message::AckRequest { nonce, interval } => {
                 trace!(core, self.id, D_PACKETS, "Handling ACK request nonce {nonce} interval {interval}");
@@ -219,13 +220,13 @@ impl Babel {
             Message::Hello { is_unicast, seqno, interval, timestamp } => {
                 let kind = if is_unicast { "unicast hello" } else { "hello" };
                 trace!(core, self.id, D_PACKETS, "Handling {kind} seqno {} interval {interval}", seqno.0);
-                self.handle_hello(core, id, from, (is_unicast, seqno, interval), timestamp);
+                self.handle_hello(core, id, from, (is_unicast, seqno, interval), timestamp, received_time);
             }
-            Message::Ihu { to, rxcost, interval, timestamps } => {
+            Message::Ihu { to, rxcost, interval, timestamps, owd } => {
                 // Ignore those which are not about us.
                 if to.is_none_or(|a| a == self.ifaces[id].local) {
                     trace!(core, self.id, D_PACKETS, "Handling IHU rxcost {rxcost} interval {interval}");
-                    self.handle_ihu(core, id, from, rxcost, interval, timestamps);
+                    self.handle_ihu(core, id, from, rxcost, interval, timestamps, owd, received_time);
                 }
             }
             Message::Update(u) => self.handle_update(core, id, from, &u),
@@ -264,11 +265,13 @@ impl Babel {
         from: IpAddr,
         (is_unicast, seqno, interval): (bool, Seqno, Btime),
         timestamp: Option<u32>,
+        received_time: Btime,
     ) {
         let Some(nid) = self.get_neighbor(core, id, from) else { return };
+        let decay = self.ifaces[id].cf.rtt_decay;
         let n = &mut self.neighbors[nid];
         if let Some(t) = timestamp {
-            n.last_timestamp = Some((t, core.now()));
+            n.receive_hello_timestamp(t, received_time, decay);
         }
         let contact = n.receive_hello(is_unicast, seqno, interval, core.now());
         let expiry = n.next_expiry();
@@ -295,6 +298,7 @@ impl Babel {
     }
 
     /// `babel_handle_ihu`
+    #[allow(clippy::too_many_arguments)]
     fn handle_ihu(
         &mut self,
         core: &mut Core,
@@ -303,14 +307,17 @@ impl Babel {
         rxcost: u16,
         interval: Btime,
         timestamps: Option<(u32, u32)>,
+        owd: Option<u32>,
+        received_time: Btime,
     ) {
         let Some(nid) = self.get_neighbor(core, id, from) else { return };
         let i = &self.ifaces[id];
         let (n, now) = (&mut self.neighbors[nid], core.now());
         let expiry = now + interval * 7 / 2;
         (n.txcost, n.ihu_expiry) = (rxcost, Some(expiry));
+        let decay = i.cf.rtt_decay;
         if let Some(rtt) =
-            timestamps.and_then(|(sent, rcvd)| n.receive_timestamps(sent, rcvd, now, i.cf.rtt_decay))
+            timestamps.and_then(|(sent, rcvd)| n.receive_timestamps(sent, rcvd, received_time, decay))
         {
             trace!(
                 core,
@@ -322,7 +329,10 @@ impl Babel {
                 n.srtt * 1000
             );
         }
-        n.forget_old_rtt(now);
+        if let Some(owd_us) = owd {
+            n.receive_owd(owd_us, received_time, decay);
+        }
+        n.forget_old_rtt(received_time);
         self.check_at(core, expiry);
         self.update_cost(core, nid);
     }
